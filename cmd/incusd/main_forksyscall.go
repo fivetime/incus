@@ -404,6 +404,10 @@ static void fuseblk_set_superblock_flags(int fs_fd, unsigned long flags, bool re
 	}
 }
 
+// FUSEBLK_HELPER_FUSE_FD is the descriptor the guest's FUSE helper is given
+// /dev/fuse on; it gets nothing above it.
+#define FUSEBLK_HELPER_FUSE_FD 3
+
 // fuseblk_create_tree creates the fuseblk superblock for the caller's block
 // device on the host, starts the FUSE server inside the container on it,
 // waits for the server to answer INIT and returns the detached mount idmapped
@@ -439,7 +443,8 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 			       unsigned long flags, unsigned int dev_major, unsigned int dev_minor)
 {
 	__do_close int root_fd = -EBADF, dev_fd = -EBADF, fuse_fd = -EBADF, fs_fd = -EBADF,
-		       src_fd = -EBADF, host_root_fd = -EBADF, host_cwd_fd = -EBADF;
+		       src_fd = -EBADF, host_root_fd = -EBADF, host_cwd_fd = -EBADF,
+		       devnull_fd = -EBADF;
 	bool guest_source = false;
 	int fd_tree, ret, status;
 	unsigned int attrs = 0;
@@ -592,9 +597,12 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 		die("error: failed to fork FUSE helper");
 
 	if (pid_helper == 0) {
-		ret = fcntl(fuse_fd, F_GETFD);
-		if (ret < 0 || fcntl(fuse_fd, F_SETFD, ret & ~FD_CLOEXEC) < 0)
-			die("error: failed to pass /dev/fuse to the FUSE helper");
+		// The helper belongs to the instance: it gets the host's
+		// /dev/null for its standard streams, so its output never
+		// reaches the daemon, and nothing but /dev/fuse beyond them.
+		devnull_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (devnull_fd < 0)
+			die("error: failed to open /dev/null for the FUSE helper");
 
 		attach_userns_fd(ns_fd);
 
@@ -609,12 +617,42 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 		if (!acquire_final_creds(pid, uid, gid, fsuid, fsgid))
 			die("error: failed to acquire final creds");
 
-		snprintf(buf, sizeof(buf), "/dev/fd/%d", fuse_fd);
+		if (fuse_fd <= STDERR_FILENO || devnull_fd <= STDERR_FILENO)
+			die("error: unexpected descriptors for the FUSE helper");
+
+		// Don't leak the daemon's descriptors (such as its database
+		// listener), the namespace and pidfd handles used above, or the
+		// daemon's environment into the guest's helper. Errors past this
+		// point can't be reported: the helper's standard streams are the
+		// host's /dev/null from here on. dup2() clears FD_CLOEXEC on the
+		// copies it makes.
+		if (dup2(devnull_fd, STDIN_FILENO) < 0 ||
+		    dup2(devnull_fd, STDOUT_FILENO) < 0 ||
+		    dup2(devnull_fd, STDERR_FILENO) < 0)
+			_exit(EXIT_FAILURE);
+
+		if (fuse_fd != FUSEBLK_HELPER_FUSE_FD) {
+			if (dup2(fuse_fd, FUSEBLK_HELPER_FUSE_FD) < 0)
+				_exit(EXIT_FAILURE);
+		} else {
+			ret = fcntl(fuse_fd, F_GETFD);
+			if (ret < 0 || fcntl(fuse_fd, F_SETFD, ret & ~FD_CLOEXEC) < 0)
+				_exit(EXIT_FAILURE);
+		}
+
+		if (incus_close_range(FUSEBLK_HELPER_FUSE_FD + 1, UINT_MAX, CLOSE_RANGE_UNSHARE) < 0)
+			_exit(EXIT_FAILURE);
+
+		clearenv();
+		if (setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) < 0)
+			_exit(EXIT_FAILURE);
+
+		snprintf(buf, sizeof(buf), "/dev/fd/%d", FUSEBLK_HELPER_FUSE_FD);
 		if (strcmp(opts, "") == 0)
 			execlp(helper, helper, source, buf, (char *) NULL);
 		else
 			execlp(helper, helper, source, buf, "-o", opts, (char *) NULL);
-		die("error: failed to execute FUSE helper %s", helper);
+		_exit(EXIT_FAILURE);
 	}
 
 	close_prot_errno_disarm(fuse_fd);
@@ -1243,6 +1281,14 @@ static void mount_emulate(void)
 			fuse_source = advance_arg(true);
 			fuse_target = advance_arg(true);
 			fuse_opts = advance_arg(true);
+
+			// Don't leak the daemon's descriptors or environment into the container's mount.fuse.
+			if (incus_close_range(STDERR_FILENO + 1, UINT_MAX, CLOSE_RANGE_UNSHARE) < 0)
+				_exit(EXIT_FAILURE);
+
+			clearenv();
+			if (setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) < 0)
+				_exit(EXIT_FAILURE);
 
 			if (strcmp(fuse_opts, "") == 0)
 				execlp("mount.fuse", "mount.fuse", fuse_source, fuse_target, (char *) NULL);

@@ -69,6 +69,25 @@ test_interception() {
 
     incus exec c1 -- mount /dev/sda /mnt
     [ "$(incus exec c1 -- stat --format=%u:%g /mnt)" = "0:0" ]
+    # The helper belongs to the instance: none of the daemon's descriptors
+    # (its database listener is a socket) or environment may reach it. Check
+    # from the host, as the guest may not be allowed to inspect the helper.
+    fuse_helper_isolated() {
+        helper_pid="$(pgrep -nx fuse2fs)"
+        [ -n "${helper_pid}" ] || return 1
+        [ -n "$(ls /proc/"${helper_pid}"/fd)" ] || return 1
+        if find /proc/"${helper_pid}"/fd -mindepth 1 -printf "%l\n" | grep -q "^socket:"; then
+            return 1
+        fi
+
+        # mount.fuse may start the helper through a shell, which adds its own variables.
+        if [ "${1:-}" = "fuseblk" ]; then
+            [ "$(tr '\0' '\n' < /proc/"${helper_pid}"/environ)" = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ] || return 1
+        fi
+
+        ! tr '\0' '\n' < /proc/"${helper_pid}"/environ | grep -q "^INCUS_" || return 1
+    }
+    fuse_helper_isolated
     incus exec c1 -- umount /mnt
 
     echo "==> Testing EXT4_IOC_RESIZE_FS interception"
@@ -103,6 +122,8 @@ EOF
     # Only where the image's FUSE implementation can serve a fuseblk mount (fd mode, idmapping).
     if incus exec c1 -- mount -o sync /dev/sda /mnt 2>/dev/null; then
         incus exec c1 -- grep -q "^/dev/sda /mnt fuseblk rw,sync,nodev,relatime," /proc/self/mounts
+        # Incus starts this helper itself: nothing of the daemon's may reach it either.
+        fuse_helper_isolated fuseblk
         # The superblock is the host's, so its remount is done by Incus: flags only, nodev kept.
         incus exec c1 -- mount -o remount,async,noatime /mnt
         incus exec c1 -- grep -q "^/dev/sda /mnt fuseblk rw,nodev,noatime," /proc/self/mounts
