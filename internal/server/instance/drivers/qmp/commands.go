@@ -251,6 +251,60 @@ func (m *Monitor) MachineDefinition() (string, error) {
 	return strings.TrimSuffix(resp.Return, "-machine"), nil
 }
 
+// GetSCSIIDs returns the SCSI id of each disk and CD-ROM on the given SCSI bus, keyed by device ID.
+func (m *Monitor) GetSCSIIDs(bus string) (map[string]int, error) {
+	type qomRequest struct {
+		Path     string `json:"path"`
+		Property string `json:"property,omitempty"`
+	}
+
+	var list struct {
+		Return []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"return"`
+	}
+
+	err := m.Run("qom-list", qomRequest{Path: "/machine/peripheral"}, &list)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := map[string]int{}
+	for _, dev := range list.Return {
+		if dev.Type != "child<scsi-hd>" && dev.Type != "child<scsi-cd>" {
+			continue
+		}
+
+		// USB disks are SCSI devices too, on a bus of their own.
+		var parent struct {
+			Return string `json:"return"`
+		}
+
+		err = m.Run("qom-get", qomRequest{Path: "/machine/peripheral/" + dev.Name, Property: "parent_bus"}, &parent)
+		if err != nil {
+			return nil, err
+		}
+
+		if !strings.HasSuffix(parent.Return, "/"+bus) {
+			continue
+		}
+
+		var resp struct {
+			Return int `json:"return"`
+		}
+
+		err = m.Run("qom-get", qomRequest{Path: "/machine/peripheral/" + dev.Name, Property: "scsi-id"}, &resp)
+		if err != nil {
+			return nil, err
+		}
+
+		ids[dev.Name] = resp.Return
+	}
+
+	return ids, nil
+}
+
 // MemoryConfiguration returns the current QEMU machine memory configuration (current, max, slots).
 func (m *Monitor) MemoryConfiguration() (int64, int64, int64, error) {
 	// Prepare the request.
@@ -1164,7 +1218,14 @@ func (m *Monitor) AddSecret(id string, secret string) error {
 		"format":   "base64",
 	}
 
-	err := m.Run("object-add", &args, nil)
+	// Keep the secret out of the QMP log, which is served to instance viewers.
+	reqID := m.IncreaseID()
+	request, err := json.Marshal(qmpCommand{ID: reqID, Execute: "object-add", Arguments: &args})
+	if err != nil {
+		return err
+	}
+
+	err = m.RunJSON(request, nil, false, reqID)
 	if err != nil && !strings.Contains(err.Error(), "attempt to add duplicate property") {
 		return fmt.Errorf("Failed adding object: %w", err)
 	}
@@ -1198,14 +1259,6 @@ func (m *Monitor) SEVCapabilities() (AMDSEVCapabilities, error) {
 
 // NBDServerStart starts internal NBD server and returns a connection to it.
 func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Conn, error) {
-	var args struct {
-		Addr struct {
-			Data map[string]any `json:"data"`
-			Type string         `json:"type"`
-		} `json:"addr"`
-		MaxConnections int `json:"max-connections"`
-	}
-
 	// QEMU may have dropped privileges, bind the socket ourselves and pass the FD.
 	err := os.Remove(listenPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -1232,14 +1285,7 @@ func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Con
 		return nil, fmt.Errorf("Failed sending listener file descriptor: %w", err)
 	}
 
-	args.Addr.Type = "fd"
-	args.Addr.Data = map[string]any{
-		"str": listenPath,
-	}
-
-	args.MaxConnections = maxConnections
-
-	err = m.Run("nbd-server-start", args, nil)
+	err = m.nbdServerStart(listenPath, maxConnections)
 	if err != nil {
 		return nil, err
 	}
@@ -1255,26 +1301,30 @@ func (m *Monitor) NBDServerStart(listenPath string, maxConnections int) (net.Con
 
 // NBDUnixServerStart starts an internal NBD server listening on the specified Unix socket.
 func (m *Monitor) NBDUnixServerStart(path string) error {
-	var args struct {
-		Addr struct {
-			Data struct {
-				Str string `json:"str"`
-			} `json:"data"`
-			Type string `json:"type"`
-		} `json:"addr"`
-		MaxConnections int `json:"max-connections"`
-	}
+	return m.nbdServerStart(path, 1)
+}
 
-	args.Addr.Type = "fd"
-	args.Addr.Data.Str = path
-	args.MaxConnections = 1
+// nbdServerStart starts the internal NBD server on a previously sent file descriptor.
+// Clients connect before the exports are ready, so QEMU's 10s handshake limit is turned off.
+func (m *Monitor) nbdServerStart(fdName string, maxConnections int) error {
+	args := map[string]any{
+		"addr": map[string]any{
+			"type": "fd",
+			"data": map[string]any{"str": fdName},
+		},
+		"max-connections":       maxConnections,
+		"handshake-max-seconds": 0,
+	}
 
 	err := m.Run("nbd-server-start", args, nil)
-	if err != nil {
-		return err
+	if err != nil && strings.Contains(err.Error(), "handshake-max-seconds") {
+		// QEMU versions before 9.2 have no handshake limit.
+		delete(args, "handshake-max-seconds")
+
+		err = m.Run("nbd-server-start", args, nil)
 	}
 
-	return nil
+	return err
 }
 
 // NBDServerStop stops the internal NBD server.
@@ -1379,6 +1429,31 @@ func (m *Monitor) QueryNamedBlockNodes() ([]string, error) {
 	result := []string{}
 	for _, r := range resp.Return {
 		result = append(result, r.NodeName)
+	}
+
+	return result, nil
+}
+
+// InsertedBlockNodes returns the top block node of each block device that has a medium inserted.
+func (m *Monitor) InsertedBlockNodes() ([]string, error) {
+	var resp struct {
+		Return []struct {
+			Inserted *struct {
+				NodeName string `json:"node-name"`
+			} `json:"inserted"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-block", nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	result := []string{}
+	for _, r := range resp.Return {
+		if r.Inserted != nil && r.Inserted.NodeName != "" {
+			result = append(result, r.Inserted.NodeName)
+		}
 	}
 
 	return result, nil
@@ -1546,6 +1621,41 @@ func (m *Monitor) BlockNodeDirtyBitmaps(nodeName string) ([]BlockDirtyInfo, erro
 	return nil, fmt.Errorf("Block node %q not found", nodeName)
 }
 
+// BlockNodeChildren returns the driver of the given block node and its child node names by role.
+// QEMU versions before 10.1 don't report the children.
+func (m *Monitor) BlockNodeChildren(nodeName string) (string, map[string]string, error) {
+	var resp struct {
+		Return []struct {
+			NodeName string `json:"node-name"`
+			Driver   string `json:"drv"`
+			Children []struct {
+				NodeName string `json:"node-name"`
+				Child    string `json:"child"`
+			} `json:"children"`
+		} `json:"return"`
+	}
+
+	err := m.Run("query-named-block-nodes", nil, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+
+	for _, node := range resp.Return {
+		if node.NodeName != nodeName {
+			continue
+		}
+
+		children := make(map[string]string, len(node.Children))
+		for _, child := range node.Children {
+			children[child.Child] = child.NodeName
+		}
+
+		return node.Driver, children, nil
+	}
+
+	return "", nil, fmt.Errorf("Block node %q not found", nodeName)
+}
+
 // BlockNodeProtocol represents the protocol node holding the data of a block node.
 type BlockNodeProtocol struct {
 	NodeName string
@@ -1648,6 +1758,9 @@ func (m *Monitor) blockJobDismiss(jobID string) error {
 func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool) (bool, error) {
 	queryDeadline := time.Now().Add(2 * time.Minute)
 
+	// Poll quickly at first, as most jobs settle within milliseconds, then back off to once a second.
+	interval := 10 * time.Millisecond
+
 	for {
 		var resp struct {
 			Return []struct {
@@ -1707,7 +1820,8 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 			return true, nil
 		}
 
-		time.Sleep(1 * time.Second)
+		time.Sleep(interval)
+		interval = min(interval*2, time.Second)
 	}
 }
 
@@ -1999,7 +2113,8 @@ func (m *Monitor) RingbufRead(device string) (string, error) {
 
 	var sb strings.Builder
 
-	for {
+	// Stop after a ring buffer's worth, the guest can refill it faster than it's drained.
+	for sb.Len() < ConsoleRingbufSize {
 		err := m.Run("ringbuf-read", args, &readResp)
 		if err != nil {
 			// The device may have been swapped to a socket since the check above, return what was read.
@@ -2076,7 +2191,7 @@ func (m *Monitor) ChardevChange(device string, info ChardevChangeInfo) error {
 
 		args.ID = device
 		args.Backend.Type = info.Type
-		args.Backend.Data.Size = 1048576
+		args.Backend.Data.Size = ConsoleRingbufSize
 
 		return m.Run("chardev-change", args, nil)
 	}

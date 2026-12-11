@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os/exec"
 	"slices"
@@ -62,7 +63,7 @@ func (d Nftables) Compat() (bool, error) {
 	}
 
 	// Check whether in use by parsing ruleset and looking for existing rules.
-	ruleset, err := d.nftParseRuleset()
+	ruleset, err := d.nftParseList("ruleset")
 	if err != nil {
 		return false, fmt.Errorf("Failed parsing nftables existing ruleset: %w", err)
 	}
@@ -85,10 +86,10 @@ type nftGenericItem struct {
 	Name     string `json:"name"`   // Name of item (for tables and chains).
 }
 
-// nftParseRuleset parses the ruleset and returns the generic parts as a slice of items.
-func (d Nftables) nftParseRuleset() ([]nftGenericItem, error) {
+// nftParseList parses the listing of an object (ruleset or chains) into generic items.
+func (d Nftables) nftParseList(object string) ([]nftGenericItem, error) {
 	// Dump ruleset as JSON. Use -nn flags to avoid doing DNS lookups of IPs mentioned in any rules.
-	cmd := exec.Command("nft", "--terse", "--json", "-nn", "list", "ruleset")
+	cmd := exec.Command("nft", "--terse", "--json", "-nn", "list", object)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -375,8 +376,8 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		tplFields["macFiltering"] = true
 	}
 
-	// Filter unwanted ethernet frames when using IP filtering.
-	if len(IPv4Nets)+len(IPv6Nets) > 0 {
+	// Filter unwanted ethernet frames when using IP filtering, including when a family is blocked.
+	if IPv4Nets != nil || IPv6Nets != nil {
 		tplFields["filterUnwantedFrames"] = true
 		tplFields["macFiltering"] = true
 	}
@@ -463,6 +464,46 @@ func (d Nftables) InstanceSetupBridgeFilter(projectName string, instanceName str
 		return fmt.Errorf("Failed adding bridge filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
 	}
 
+	// The bridge hooks run after the frame has been recorded against this port and don't run at all for
+	// Open vSwitch ports, so the source addresses also have to be filtered at the device's ingress.
+	if tplFields["macFiltering"] != nil {
+		err = d.instanceSetupSrcMACFilter(deviceLabel, tplFields)
+		if err != nil {
+			return err
+		}
+	} else {
+		err = d.removeChains([]string{"netdev"}, deviceLabel, "srcmac")
+		if err != nil {
+			return fmt.Errorf("Failed clearing source MAC filter for instance device %q: %w", deviceLabel, err)
+		}
+	}
+
+	return nil
+}
+
+// instanceSetupSrcMACFilter installs the device ingress chain dropping spoofed source addresses.
+func (d Nftables) instanceSetupSrcMACFilter(deviceLabel string, bridgeFields map[string]any) error {
+	tplFields := maps.Clone(bridgeFields)
+	tplFields["family"] = "netdev"
+
+	// Replace any existing chain in the same transaction so a failure leaves it untouched.
+	existingChains, err := d.findChains([]string{"netdev"}, deviceLabel, "srcmac")
+	if err != nil {
+		return err
+	}
+
+	preamble := []string{}
+	for _, chain := range existingChains {
+		preamble = append(preamble, fmt.Sprintf("flush chain %s %s %s", chain.Family, nftablesNamespace, chain.Name), fmt.Sprintf("delete chain %s %s %s", chain.Family, nftablesNamespace, chain.Name))
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfig(nftablesInstanceSrcMACFilter, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding source address filter for instance device %q: %w", deviceLabel, err)
+	}
+
 	return nil
 }
 
@@ -474,6 +515,89 @@ func (d Nftables) InstanceClearBridgeFilter(projectName string, instanceName str
 	err := d.removeChains([]string{"bridge"}, deviceLabel, "in", "fwd", "out")
 	if err != nil {
 		return fmt.Errorf("Failed clearing bridge filter rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	err = d.removeChains([]string{"netdev"}, deviceLabel, "srcmac")
+	if err != nil {
+		return fmt.Errorf("Failed clearing source MAC filter for instance device %q: %w", deviceLabel, err)
+	}
+
+	return nil
+}
+
+// InstanceSetupRoutedFilter applies network ACLs to a routed NIC's host-side interface in the inet family.
+func (d Nftables) InstanceSetupRoutedFilter(projectName string, instanceName string, deviceName string, hostName string, vrf bool, aclRules []ACLRule) error {
+	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
+
+	nftRules, err := d.aclRulesToNftRules(hostName, aclRules)
+	if err != nil {
+		return fmt.Errorf("Failed generating routed ACL rules for instance device %q: %w", deviceLabel, err)
+	}
+
+	// In a VRF, the input and forward hooks see the VRF device as iifname, so match the enslaved device instead.
+	inMatch := "iifname"
+	if vrf {
+		inMatch = "meta sdifname"
+	}
+
+	hostNameQuoted := "\"" + hostName + "\""
+	egressRules := func(rules ...string) []string {
+		out := make([]string, 0, len(rules))
+		for _, rule := range rules {
+			out = append(out, strings.Replace(rule, "iifname "+hostNameQuoted, inMatch+" "+hostNameQuoted, 1))
+		}
+
+		return out
+	}
+
+	tplFields := map[string]any{
+		"namespace":      nftablesNamespace,
+		"chainSeparator": nftablesChainSeparator,
+		"family":         "inet",
+		"deviceLabel":    deviceLabel,
+		"hostName":       hostName,
+		"inMatch":        inMatch,
+
+		// Egress rules match traffic from the instance, reject works in every inet hook.
+		"aclEgressDropRules":   egressRules(nftRules.inDropRules...),
+		"aclEgressRejectRules": egressRules(nftRules.inRejectRules...),
+		"aclEgressAcceptRules": egressRules(append(nftRules.inAcceptRules4, nftRules.inAcceptRules6...)...),
+		"aclEgressDefaultRule": egressRules(nftRules.defaultInRule)[0],
+
+		// Ingress rules match traffic to the instance.
+		"aclIngressDropRules":   nftRules.outDropRules,
+		"aclIngressAcceptRules": nftRules.outAcceptRules,
+		"aclIngressDefaultRule": nftRules.defaultOutRule,
+	}
+
+	// Replace any existing chains in the same transaction so a failure leaves them untouched.
+	existingChains, err := d.findChains([]string{"inet"}, deviceLabel, nftablesRoutedFilterChains...)
+	if err != nil {
+		return err
+	}
+
+	preamble := []string{}
+	for _, chain := range existingChains {
+		preamble = append(preamble, fmt.Sprintf("flush chain %s %s %s", chain.Family, nftablesNamespace, chain.Name), fmt.Sprintf("delete chain %s %s %s", chain.Family, nftablesNamespace, chain.Name))
+	}
+
+	tplFields["preamble"] = preamble
+
+	err = d.applyNftConfig(nftablesInstanceRoutedFilter, tplFields)
+	if err != nil {
+		return fmt.Errorf("Failed adding routed filter rules for instance device %q (%s): %w", deviceLabel, tplFields["family"], err)
+	}
+
+	return nil
+}
+
+// InstanceClearRoutedFilter removes the filter rules that apply network ACLs to a routed NIC.
+func (d Nftables) InstanceClearRoutedFilter(projectName string, instanceName string, deviceName string) error {
+	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
+
+	err := d.removeChains([]string{"inet"}, deviceLabel, nftablesRoutedFilterChains...)
+	if err != nil {
+		return fmt.Errorf("Failed clearing routed filter rules for instance device %q: %w", deviceLabel, err)
 	}
 
 	return nil
@@ -818,7 +942,8 @@ func (d Nftables) applyNftConfig(tpl *template.Template, tplFields map[string]an
 // findChains returns the specified chains that exist in the specified families, in the order they were requested.
 // If not empty, chain suffix is appended to each chain name, separated with "_".
 func (d Nftables) findChains(families []string, chainSuffix string, chains ...string) ([]nftGenericItem, error) {
-	ruleset, err := d.nftParseRuleset()
+	// Only list the chains as dumping every rule is slow.
+	ruleset, err := d.nftParseList("chains")
 	if err != nil {
 		return nil, err
 	}
@@ -926,7 +1051,7 @@ func (d Nftables) InstanceSetupNetPrio(projectName string, instanceName string, 
 // InstanceClearNetPrio removes setting of skb->priority for the specified instance device on the host interface.
 func (d Nftables) InstanceClearNetPrio(projectName string, instanceName string, deviceName string) error {
 	if deviceName == "" {
-		return fmt.Errorf("Failed clearing netprio rules for instance %q in project %q: device name is empty", projectName, instanceName)
+		return fmt.Errorf("Failed clearing netprio rules for instance %q in project %q: device name is empty", instanceName, projectName)
 	}
 
 	deviceLabel := d.instanceDeviceLabel(projectName, instanceName, deviceName)
@@ -1024,10 +1149,10 @@ func (d Nftables) buildRemainingRuleParts(rule *ACLRule, ipVersion uint) (string
 
 		if rule.ICMPType != "" {
 			args = append(args, protoName, "type", rule.ICMPType)
+		}
 
-			if rule.ICMPCode != "" {
-				args = append(args, protoName, "code", rule.ICMPCode)
-			}
+		if rule.ICMPCode != "" {
+			args = append(args, protoName, "code", rule.ICMPCode)
 		}
 	}
 
@@ -1597,7 +1722,7 @@ func (d Nftables) NetworkDeleteAddressSetsIfUnused(nftTable string) error {
 	// Collect set names.
 	setNames := make(map[string]struct{})
 	for _, entry := range setsOutput.Nftables {
-		if entry.Set != nil && entry.Set.Family == nftTable {
+		if entry.Set != nil && entry.Set.Family == nftTable && entry.Set.Table == nftablesNamespace {
 			setNames[entry.Set.Name] = struct{}{}
 		}
 	}

@@ -142,9 +142,13 @@ type Daemon struct {
 	// Status control.
 	setupChan      chan struct{}      // Closed when basic Daemon setup is completed
 	waitReady      *cancel.Canceller  // Cancelled when fully ready
+	stateReady     *cancel.Canceller  // Cancelled once the state can serve instance hooks
 	shutdownCtx    context.Context    // Cancelled when shutdown starts.
 	shutdownCancel context.CancelFunc // Cancels the shutdownCtx to indicate shutdown starting.
 	shutdownDoneCh chan error         // Receives the result of the d.Stop() function and tells the daemon to end.
+
+	hostShutdownCtx    context.Context    // Cancelled when the instances are being stopped along with the server.
+	hostShutdownCancel context.CancelFunc // Cancels the hostShutdownCtx.
 
 	shutdownForceCtx    context.Context    // Cancelled when the shutdown should stop waiting on operations and instances.
 	shutdownForceCancel context.CancelFunc // Cancels the shutdownForceCtx to force the shutdown.
@@ -207,6 +211,7 @@ func newDaemon(config *DaemonConfig, osInfo *sys.OS) *Daemon {
 	devIncusEvents := events.NewDevIncusServer(daemon.Debug, daemon.Verbose)
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	shutdownForceCtx, shutdownForceCancel := context.WithCancel(context.Background())
+	hostShutdownCtx, hostShutdownCancel := context.WithCancel(context.Background())
 
 	d := &Daemon{
 		clientCerts:    &certificate.Cache{},
@@ -217,9 +222,13 @@ func newDaemon(config *DaemonConfig, osInfo *sys.OS) *Daemon {
 		os:             osInfo,
 		setupChan:      make(chan struct{}),
 		waitReady:      cancel.New(context.Background()),
+		stateReady:     cancel.New(context.Background()),
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
 		shutdownDoneCh: make(chan error),
+
+		hostShutdownCtx:    hostShutdownCtx,
+		hostShutdownCancel: hostShutdownCancel,
 
 		shutdownForceCtx:    shutdownForceCtx,
 		shutdownForceCancel: shutdownForceCancel,
@@ -618,6 +627,20 @@ func (d *Daemon) getTrustedCertificates() (map[certificate.Type]map[string]x509.
 // Returns whether trusted or not, the username (or certificate fingerprint) of the trusted client, and the type of
 // client that has been authenticated (cluster, unix, or tls).
 func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, string, string, map[string]any, error) {
+	// Reuse the result when the request was already authenticated.
+	protocol, okProtocol := r.Context().Value(request.CtxProtocol).(string)
+	username, okUsername := r.Context().Value(request.CtxUsername).(string)
+	if okProtocol && okUsername {
+		var claims map[string]any
+
+		val, ok := r.Context().Value(request.CtxClaims).(map[string]any)
+		if ok {
+			claims = val
+		}
+
+		return true, username, protocol, claims, nil
+	}
+
 	trustedCerts, err := d.getTrustedCertificates()
 	if err != nil {
 		return false, "", "", nil, err
@@ -703,7 +726,7 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
 	if r.URL.Path == "/1.0/metrics" && peerCert != nil {
 		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert(), trustCACertificates)
 		if trusted {
-			return true, username, api.AuthenticationMethodTLS, nil, nil
+			return true, d.trustStoreFingerprint(peerCert, username), api.AuthenticationMethodTLS, nil, nil
 		}
 
 		trusted, username = localUtil.CheckTrustStateIssuer(r.TLS.PeerCertificates, trustedCerts[certificate.TypeMetrics], d.endpoints.NetworkCert())
@@ -716,18 +739,48 @@ func (d *Daemon) Authenticate(w http.ResponseWriter, r *http.Request) (bool, str
 	if peerCert != nil {
 		trusted, username := localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert(), trustCACertificates)
 		if trusted {
-			return true, username, api.AuthenticationMethodTLS, nil, nil
+			username = d.trustStoreFingerprint(peerCert, username)
+			_, isMetrics := trustedCerts[certificate.TypeMetrics][username]
+			if !isMetrics {
+				return true, username, api.AuthenticationMethodTLS, nil, nil
+			}
 		}
 	}
 
 	// Validate TLS certificates issued by a trusted CA certificate.
 	trusted, username := localUtil.CheckTrustStateIssuer(r.TLS.PeerCertificates, trustedCerts[certificate.TypeClient], d.endpoints.NetworkCert())
-	if trusted {
+	_, isMetrics := trustedCerts[certificate.TypeMetrics][username]
+	if trusted && !isMetrics {
 		return true, username, api.AuthenticationMethodTLS, nil, nil
 	}
 
 	// Reject unauthorized.
 	return false, "", "", nil, nil
+}
+
+// trustStoreFingerprint maps a CA-issued certificate to its trust store entry by what the CA signed,
+// so a re-encoded signature can't shed the entry's restrictions. Returns the presented fingerprint
+// when there is no matching entry.
+func (d *Daemon) trustStoreFingerprint(cert *x509.Certificate, fingerprint string) string {
+	certs := d.clientCerts.GetCertificates()
+	certTypes := []certificate.Type{certificate.TypeClient, certificate.TypeMetrics}
+
+	for _, certType := range certTypes {
+		_, ok := certs[certType][fingerprint]
+		if ok {
+			return fingerprint
+		}
+	}
+
+	for _, certType := range certTypes {
+		for fp, entry := range certs[certType] {
+			if bytes.Equal(entry.RawTBSCertificate, cert.RawTBSCertificate) {
+				return fp
+			}
+		}
+	}
+
+	return fingerprint
 }
 
 // State creates a new State instance linked to our internal db and os.
@@ -760,6 +813,7 @@ func (d *Daemon) State() *state.State {
 		Events:                 d.events,
 		Firewall:               d.firewall,
 		GlobalConfig:           globalConfig,
+		HostShutdownCtx:        d.hostShutdownCtx,
 		InstanceTypes:          instanceTypes,
 		LocalConfig:            localConfig,
 		OS:                     d.os,
@@ -831,6 +885,23 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 			}
 		}
 
+		// Drop client-supplied forwarded requestor headers; only a cluster member may set them.
+		if protocol != "cluster" {
+			for _, header := range request.ForwardedHeaders {
+				r.Header.Del(header)
+			}
+		}
+
+		// Block remote clients on startup, before the trust store and authorization config are loaded.
+		if !slices.Contains([]string{"unix", "cluster"}, protocol) {
+			select {
+			case <-d.setupChan:
+			default:
+				_ = response.Unavailable(errors.New("Daemon is starting up")).Render(w)
+				return
+			}
+		}
+
 		// Restrict internal queries to remote, non-cluster, clients
 		if apiVersion == "internal" && !slices.Contains([]string{"unix", "cluster"}, protocol) {
 			internalAllowed := func() bool {
@@ -840,7 +911,7 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 				}
 
 				// Allow select endpoints (unstable API but CLI supported).
-				if slices.Contains([]string{"debug/pprof/{name...}", "recover/import", "recover/validate", "server-certificate", "sql"}, c.Path) {
+				if slices.Contains([]string{"debug/locks", "debug/pprof/{name...}", "recover/import", "recover/validate", "server-certificate", "sql"}, c.Path) {
 					return true
 				}
 
@@ -893,6 +964,7 @@ func (d *Daemon) createCmd(restAPI *http.ServeMux, apiVersion string, c APIEndpo
 				ctx = context.WithValue(ctx, request.CtxForwardedAddress, r.Header.Get(request.HeaderForwardedAddress))
 				ctx = context.WithValue(ctx, request.CtxForwardedUsername, r.Header.Get(request.HeaderForwardedUsername))
 				ctx = context.WithValue(ctx, request.CtxForwardedProtocol, r.Header.Get(request.HeaderForwardedProtocol))
+				ctx = context.WithValue(ctx, request.CtxForwardedUnixIsRoot, r.Header.Get(request.HeaderForwardedUnixIsRoot) == "true")
 
 				forwardedClaims := r.Header.Get(request.HeaderForwardedClaims)
 				if forwardedClaims != "" {
@@ -1110,13 +1182,33 @@ func (d *Daemon) Init() error {
 	return nil
 }
 
+// projectConfig returns the configuration of a project for the authorizer.
+func (d *Daemon) projectConfig(ctx context.Context, projectName string) (map[string]string, error) {
+	var config map[string]string
+
+	err := d.db.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbProject, err := dbCluster.GetProject(ctx, tx.Tx(), projectName)
+		if err != nil {
+			return err
+		}
+
+		config, err = dbCluster.GetProjectConfig(ctx, tx.Tx(), dbProject.ID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return config, nil
+}
+
 func (d *Daemon) init() error {
 	var err error
 
 	var dbWarnings []dbCluster.Warning
 
 	// Set up the authorization router.
-	d.authorizer, err = auth.NewRouter(d.shutdownCtx, logger.Log, d.clientCerts)
+	d.authorizer, err = auth.NewRouter(d.shutdownCtx, logger.Log, d.clientCerts, auth.WithProjectConfigFunc(d.projectConfig))
 	if err != nil {
 		return err
 	}
@@ -1648,18 +1740,12 @@ func (d *Daemon) init() error {
 	// Setup tertiary listeners that may use managed network addresses and must be started after networks.
 	metricsAddress := d.localConfig.MetricsAddress()
 	if metricsAddress != "" {
-		err = d.endpoints.UpMetrics(metricsAddress)
-		if err != nil {
-			return err
-		}
+		d.endpoints.UpMetrics(metricsAddress)
 	}
 
 	storageBucketsAddress := d.localConfig.StorageBucketsAddress()
 	if storageBucketsAddress != "" {
-		err = d.endpoints.UpStorageBuckets(storageBucketsAddress)
-		if err != nil {
-			return err
-		}
+		d.endpoints.UpStorageBuckets(storageBucketsAddress)
 	}
 
 	// Load instance placement scriptlet.
@@ -1694,7 +1780,9 @@ func (d *Daemon) init() error {
 
 		d.devmonitor, err = fsmonitor.New(d.State().ShutdownCtx, prefixPath)
 		if err != nil {
-			return err
+			// The kernel limits are shared with the containers, don't let them keep the daemon down.
+			logger.Warn("Failed to start the device monitor, device hotplug is unavailable", logger.Ctx{"err": err})
+			d.devmonitor = fsmonitor.NewNoop(prefixPath)
 		}
 
 		// A previous daemon process cannot continue a rootfs materialization operation.
@@ -1825,6 +1913,9 @@ func (d *Daemon) init() error {
 	// Start all background tasks
 	d.tasks.Start(d.shutdownCtx)
 
+	// Instance hooks may run during autostart, the state is ready for them.
+	d.stateReady.Cancel()
+
 	// Restore instances
 	instancesStart(d.State(), instances)
 
@@ -1914,6 +2005,11 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 
 	s := d.State()
 
+	// Have the instances keep their power state so they get started back.
+	if sig == unix.SIGPWR {
+		d.hostShutdownCancel()
+	}
+
 	evacuated := false
 	if sig == unix.SIGPWR && d.serverClustered && s.GlobalConfig.ShutdownAction() == "evacuate" && !s.DB.Cluster.LocalNodeIsEvacuated() {
 		// Handle early evacuation before proceeding with shutdown.
@@ -1991,6 +2087,9 @@ func (d *Daemon) Stop(ctx context.Context, sig os.Signal) error {
 		logger.Info("Stopping daemon storage volumes")
 		done := make(chan struct{})
 		go func() {
+			// Don't leave diskless resources behind.
+			storageDrivers.LinstorFlushDetaches()
+
 			err := daemonStorageVolumesUnmount(s)
 			if err != nil {
 				logger.Error("Failed to unmount image and backup volumes", logger.Ctx{"err": err})
@@ -2181,7 +2280,7 @@ func (d *Daemon) setupAuthorization(reload ...string) error {
 		}
 	}
 
-	return d.authorizer.Configure(d.globalConfig.AuthorizationClientRoutes(), optional)
+	return d.authorizer.Configure(d.globalConfig.AuthorizationClientRoutes(), optional, d.globalConfig.TrustCACertificates())
 }
 
 // setupAuthorizationScriptlet loads scriptlet driver.

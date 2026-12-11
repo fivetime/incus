@@ -29,6 +29,7 @@ type MountInfo struct {
 	DiskPath    string                               // The location of the block disk (if supported).
 	BackingPath []string                             // The location of the block disk (backing disk for qcow2).
 	PostHooks   []func(inst instance.Instance) error // Hooks to be called following a mount.
+	Qcow2       bool                                 // Whether the disk is qcow2 formatted (from the volume config, not its content).
 }
 
 // Type represents an Incus storage pool type.
@@ -83,6 +84,7 @@ type Pool interface {
 	SetInstanceQuota(inst instance.Instance, size string, vmStateSize string, op *operations.Operation) error
 
 	MountInstance(inst instance.Instance, op *operations.Operation) (*MountInfo, error)
+	MountInstanceReadOnly(inst instance.Instance, op *operations.Operation) (*MountInfo, error)
 	UnmountInstance(inst instance.Instance, op *operations.Operation) error
 	UnmountInstanceStrict(inst instance.Instance, op *operations.Operation) error
 	SetInstanceAccessMode(inst instance.Instance, mode drivers.VolumeAccessMode, op *operations.Operation) error

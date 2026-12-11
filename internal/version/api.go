@@ -609,6 +609,17 @@ var APIExtensions = []string{
 	"image_volume_size_hint",
 	"network_allocations_project",
 	"storage_lvm_snapshot_chunk_size",
+	"nic_bridged_vlan_ingress",
+	"network_dns_domain_none",
+	"events_target",
+	"network_ovn_parent_shared",
+	"instance_migration_keep_paused",
+	"nic_routed_acls",
+	"kernel_boot",
+	"storage_volume_backup_import",
+	"storage_volume_snapshot_state",
+	"backup_import_copy",
+	"image_import_alias_description",
 
 	// Fork-only extensions. Keep these after every upstream entry so that
 	// merging upstream only ever conflicts at this boundary, and so an

@@ -2192,6 +2192,45 @@ func (o *NB) GetLogicalSwitchPortLocation(ctx context.Context, portName OVNSwitc
 	return val, nil
 }
 
+// UpdateLogicalSwitchPortLocation sets the location of a logical switch port.
+func (o *NB) UpdateLogicalSwitchPortLocation(ctx context.Context, portName OVNSwitchPort, location string) error {
+	// Get the logical switch port.
+	lsp := ovnNB.LogicalSwitchPort{
+		Name: string(portName),
+	}
+
+	err := o.get(ctx, &lsp)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	if lsp.ExternalIDs == nil {
+		lsp.ExternalIDs = map[string]string{}
+	}
+
+	lsp.ExternalIDs[ovnExtIDIncusLocation] = location
+
+	// Update the record.
+	operations, err := o.client.Where(&lsp).Update(&lsp)
+	if err != nil {
+		return err
+	}
+
+	// Apply the changes.
+	resp, err := o.client.Transact(ctx, operations...)
+	if err != nil {
+		return err
+	}
+
+	_, err = ovsdb.CheckOperationResults(resp, operations)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // UpdateLogicalSwitchPortDHCP updates the DHCP options on the logical switch port.
 func (o *NB) UpdateLogicalSwitchPortDHCP(ctx context.Context, portName OVNSwitchPort, dhcpV4UUID OVNDHCPOptionsUUID, dhcpV6UUID OVNDHCPOptionsUUID) error {
 	// Get the logical switch port.
@@ -3141,12 +3180,18 @@ func (o *NB) CreatePortGroup(ctx context.Context, projectID int64, portGroupName
 
 	// Apply the changes.
 	resp, err := o.client.Transact(ctx, operations...)
-	if err != nil {
-		return err
+	if err == nil {
+		_, err = ovsdb.CheckOperationResults(resp, operations)
 	}
 
-	_, err = ovsdb.CheckOperationResults(resp, operations)
 	if err != nil {
+		// A concurrent creation of the same port group makes the transaction fail.
+		existing := ovnNB.PortGroup{Name: string(portGroupName)}
+		getErr := o.get(ctx, &existing)
+		if getErr == nil {
+			return ErrExists
+		}
+
 		return err
 	}
 

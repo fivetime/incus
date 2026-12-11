@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
 	internalInstance "github.com/lxc/incus/v7/internal/instance"
@@ -53,6 +55,7 @@ import (
 var apiInternal = []APIEndpoint{
 	internalACMEChallengeCmd,
 	internalBGPStateCmd,
+	internalDebugLocksCmd,
 	internalDebugPprofCmd,
 	internalClusterAcceptCmd,
 	internalClusterAssignCmd,
@@ -384,7 +387,7 @@ func internalServerCertificatePut(d *Daemon, r *http.Request) response.Response 
 		return response.BadRequest(errors.New("Private key must be a PEM encoded key"))
 	}
 
-	cert, err := localtls.KeyPairFromRaw(certBytes, keyBytes)
+	_, err = localtls.KeyPairFromRaw(certBytes, keyBytes)
 	if err != nil {
 		return response.BadRequest(fmt.Errorf("Invalid certificate or key: %w", err))
 	}
@@ -395,6 +398,12 @@ func internalServerCertificatePut(d *Daemon, r *http.Request) response.Response 
 	err = internalUtil.WriteCert(s.OS.VarDir, "server", certBytes, keyBytes, nil)
 	if err != nil {
 		return response.SmartError(fmt.Errorf("Failed to write new server certificate: %w", err))
+	}
+
+	// Load it back from disk so the CA and CRL come along.
+	cert, err := internalUtil.LoadServerCert(s.OS.VarDir)
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	s.Endpoints.NetworkUpdateCert(cert)
@@ -463,8 +472,8 @@ func internalContainerOnStart(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalContainerOnStopNS(d *Daemon, r *http.Request) response.Response {
-	// Wait until daemon is fully started.
-	<-d.waitReady.Done()
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
 
 	s := d.State()
 
@@ -496,8 +505,8 @@ func internalContainerOnStopNS(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalContainerOnStop(d *Daemon, r *http.Request) response.Response {
-	// Wait until daemon is fully started.
-	<-d.waitReady.Done()
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
 
 	s := d.State()
 
@@ -526,8 +535,8 @@ func internalContainerOnStop(d *Daemon, r *http.Request) response.Response {
 }
 
 func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Response {
-	// Wait until daemon is fully started.
-	<-d.waitReady.Done()
+	// Wait until the daemon state is ready, autostart may still be in progress.
+	<-d.stateReady.Done()
 
 	s := d.State()
 
@@ -556,7 +565,7 @@ func internalVirtualMachineOnResize(d *Daemon, r *http.Request) response.Respons
 			return response.BadRequest(fmt.Errorf("Invalid device/size tuple: %s", dev))
 		}
 
-		size, err := strconv.ParseInt(fields[1], 16, 64)
+		size, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil {
 			return response.BadRequest(err)
 		}
@@ -756,7 +765,7 @@ func internalSQLExec(tx *sql.Tx, statement string, result *internalSQL.SQLResult
 
 // internalImportFromBackup creates instance, storage pool and volume DB records from an instance's backup file.
 // It expects the instance volume to be mounted so that the backup.yaml file is readable.
-func internalImportFromBackup(ctx context.Context, s *state.State, projectName string, instName string, allowNameOverride bool, deviceMap map[string]map[string]string, configMap map[string]string) error {
+func internalImportFromBackup(ctx context.Context, s *state.State, projectName string, instName string, allowNameOverride bool, deviceMap map[string]map[string]string, configMap map[string]string, copyInstance bool) error {
 	if instName == "" {
 		return errors.New("The name of the instance is required")
 	}
@@ -929,6 +938,10 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		backupConf.Container.Config = map[string]string{}
 	}
 
+	if backupConf.Container.ExpandedConfig == nil {
+		backupConf.Container.ExpandedConfig = map[string]string{}
+	}
+
 	if backupConf.Container.Devices == nil {
 		backupConf.Container.Devices = make(map[string]map[string]string)
 	}
@@ -963,6 +976,33 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		}
 	}
 
+	// Filter the volatile keys like an instance copy, the snapshots get the same UUID so restoring them keeps it.
+	if copyInstance {
+		newUUID := uuid.New().String()
+
+		for _, config := range []map[string]string{backupConf.Container.Config, backupConf.Container.ExpandedConfig} {
+			for key := range config {
+				if !internalInstance.InstanceIncludeWhenCopying(key, false, backupConf.Container.Stateful) {
+					delete(config, key)
+				}
+			}
+
+			config["volatile.uuid"] = newUUID
+		}
+
+		for _, snap := range backupConf.Snapshots {
+			for key := range snap.Config {
+				if strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) && strings.HasSuffix(key, ".hwaddr") && !strings.Contains(key, ".last_state.") {
+					delete(snap.Config, key)
+				}
+			}
+
+			if snap.Config["volatile.uuid"] != "" {
+				snap.Config["volatile.uuid"] = newUUID
+			}
+		}
+	}
+
 	// Override config.
 	for key, value := range configMap {
 		// An empty value unsets the key.
@@ -976,11 +1016,32 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		backupConf.Container.ExpandedConfig[key] = value
 	}
 
+	// The root disk must stay on the pool the backup was imported to.
+	rootName, rootDev, _ := internalInstance.GetRootDiskDevice(backupConf.Container.Devices)
+	if rootName != "" && rootDev["pool"] != instancePoolName {
+		return fmt.Errorf("Root disk device pool %q doesn't match the import pool %q", rootDev["pool"], instancePoolName)
+	}
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
 	if backupConf.Container == nil {
 		return errors.New("No instance config in backup config")
+	}
+
+	// Drop the host interface names, those belong to the instance the backup was made from.
+	dropHostNames := func(config map[string]string) {
+		for key := range config {
+			if strings.HasPrefix(key, internalInstance.ConfigVolatilePrefix) && strings.HasSuffix(key, ".host_name") {
+				delete(config, key)
+			}
+		}
+	}
+
+	dropHostNames(backupConf.Container.Config)
+
+	for _, snap := range backupConf.Snapshots {
+		dropHostNames(snap.Config)
 	}
 
 	// Drop the volatile keys that restricted projects don't allow, the server regenerates them.
@@ -1003,18 +1064,30 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 		return err
 	}
 
+	err = importCheckUUID(ctx, s, projectName, instanceType, backupConf.Container.Config)
+	if err != nil {
+		return err
+	}
+
 	instDBArgs, err := backup.ConfigToInstanceDBArgs(s, backupConf, projectName, true)
 	if err != nil {
 		return err
 	}
 
-	_, instOp, cleanup, err := instance.CreateInternal(s, *instDBArgs, nil, true, true, false)
+	inst, instOp, cleanup, err := instance.CreateInternal(s, *instDBArgs, nil, true, true, false)
 	if err != nil {
 		return fmt.Errorf("Failed creating instance record: %w", err)
 	}
 
 	reverter.Add(cleanup)
 	defer instOp.Done(err)
+
+	if copyInstance {
+		err = inst.DeferTemplateApply(instance.TemplateTriggerCopy)
+		if err != nil {
+			return err
+		}
+	}
 
 	instancePath := storagePools.InstancePath(instanceType, projectName, backupConf.Container.Name, false)
 	isPrivileged := backupConf.Container.Config["security.privileged"] == ""
@@ -1131,6 +1204,39 @@ func internalImportFromBackup(ctx context.Context, s *state.State, projectName s
 
 	reverter.Success()
 	return nil
+}
+
+// importCheckUUID fails if another instance uses the imported volatile.uuid, they'd clash on QEMU process lookup and OVN ports.
+func importCheckUUID(ctx context.Context, s *state.State, projectName string, instanceType instancetype.Type, config map[string]string) error {
+	config = maps.Clone(config)
+
+	return s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		// Restricted projects generate a new volatile.uuid.
+		err := project.StripRestrictedVolatileConfig(tx, projectName, instanceType, config)
+		if err != nil {
+			return err
+		}
+
+		if config["volatile.uuid"] == "" {
+			return nil
+		}
+
+		usedProject, usedName, err := tx.GetInstanceWithUUID(ctx, config["volatile.uuid"])
+		if response.IsNotFoundError(err) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		// Instances in other projects may not be visible to the user.
+		if usedProject != projectName {
+			return api.StatusErrorf(http.StatusConflict, "Another instance already uses the backup's volatile.uuid, import the backup as a copy instead")
+		}
+
+		return api.StatusErrorf(http.StatusConflict, "Instance %q already uses the backup's volatile.uuid, import the backup as a copy instead", usedName)
+	})
 }
 
 // internalImportRootDevicePopulate considers the local and expanded devices from backup.yaml as well as the

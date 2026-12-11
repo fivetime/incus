@@ -8,12 +8,14 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lxc/incus/v7/internal/server/db"
 	"github.com/lxc/incus/v7/internal/server/db/cluster"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/network/ovn"
+	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/state"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
@@ -81,6 +83,10 @@ func (p *DirectionalPortGroups) CreatePortGroups(l logger.Logger, client *ovn.NB
 			l.Debug("Creating empty referenced ACL OVN port group", logger.Ctx{"networkACL": aclName, "portGroup": portGroupName})
 
 			err := client.CreatePortGroup(context.TODO(), projectID, portGroupName, []ovn.OVNPortGroup{}, "")
+			if errors.Is(err, ovn.ErrExists) {
+				continue // Created concurrently by another instance start.
+			}
+
 			if err != nil {
 				return fmt.Errorf("Failed creating port group %q for referenced security ACL %q setup: %w", portGroupName, aclName, err)
 			}
@@ -210,6 +216,9 @@ func PortGroupActionPriority(action string, reversed bool) int {
 	return 0
 }
 
+// ovnEnsureACLsMu serializes the local ACL port group setup.
+var ovnEnsureACLsMu sync.Mutex
+
 // OVNEnsureACLs ensures that the requested aclNames exist as OVN port groups (creates & applies ACL rules if not),
 // If reapplyRules is true then the current ACL rules in the database are applied to the existing port groups
 // rather than just new ones. Any ACLs referenced in the requested ACLs rules are also created as empty OVN port
@@ -218,6 +227,10 @@ func PortGroupActionPriority(action string, reversed bool) int {
 // is checked for existence (it is created & applies network specific ACL rules if not).
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectName string, aclNameIDs map[string]int64, aclNets map[string]NetworkACLUsage, aclNames []string, reapplyRules bool) (revert.Hook, error) {
+	// Concurrent instance starts would otherwise race on creating the same port groups.
+	ovnEnsureACLsMu.Lock()
+	defer ovnEnsureACLsMu.Unlock()
+
 	reverter := revert.New()
 	defer reverter.Fail()
 
@@ -243,9 +256,6 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 		if err != nil {
 			return fmt.Errorf("Failed getting created networks for project %q: %w", aclProjectName, err)
 		}
-
-		// The targets may be in other projects, so cache the created networks of each project.
-		projectNetworks := map[string]map[int64]api.Network{aclProjectName: networks}
 
 		for netID, network := range networks {
 			// Filter for OVN networks in Go.
@@ -279,18 +289,13 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 					return fmt.Errorf("Failed getting target network of peer %q: %w", dbPeer.Name, err)
 				}
 
-				targetNetworks, found := projectNetworks[targetProjectName]
-				if !found {
-					targetNetworks, err = tx.GetCreatedNetworksByProject(ctx, targetProjectName)
-					if err != nil {
-						return fmt.Errorf("Failed getting created networks for project %q: %w", targetProjectName, err)
-					}
-
-					projectNetworks[targetProjectName] = targetNetworks
+				projectChildren, err := project.NetworkChildren(ctx, tx, targetProjectName, targetNetName)
+				if err != nil {
+					return fmt.Errorf("Failed getting the child networks of %q: %w", targetNetName, err)
 				}
 
-				for childNetID, childNetwork := range targetNetworks {
-					if childNetwork.Type == "ovn" && childNetwork.Config["parent"] == targetNetName {
+				for _, childNetworks := range projectChildren {
+					for childNetID := range childNetworks {
 						peerTargetNetIDs[peerKey] = append(peerTargetNetIDs[peerKey], childNetID)
 					}
 				}
@@ -431,6 +436,10 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 
 			// Create OVN network specific port group and link it to switch by adding the router port.
 			err = client.CreatePortGroup(context.TODO(), projectID, netPortGroupName, dPortGroups.PortGroups(), OVNIntSwitchName(aclNet.ID), OVNIntSwitchRouterPortName(aclNet.ID))
+			if errors.Is(err, ovn.ErrExists) {
+				continue // Created concurrently by another instance start.
+			}
+
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating port group %q for security ACL %q and network %q setup: %w", netPortGroupName, aclStatus.name, aclNet.Name, err)
 			}
@@ -458,6 +467,10 @@ func OVNEnsureACLs(s *state.State, l logger.Logger, client *ovn.NB, aclProjectNa
 
 			// Create OVN network specific port group and link it to switch by adding the router port.
 			err := client.CreatePortGroup(context.TODO(), projectID, netPortGroupName, dPortGroups.PortGroups(), OVNIntSwitchName(aclNet.ID), OVNIntSwitchRouterPortName(aclNet.ID))
+			if errors.Is(err, ovn.ErrExists) {
+				continue // Created concurrently by another instance start.
+			}
+
 			if err != nil {
 				return nil, fmt.Errorf("Failed creating port group %q for security ACL %q and network %q setup: %w", netPortGroupName, aclStatus.name, aclNet.Name, err)
 			}
@@ -1150,6 +1163,11 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 				return nil
 			}
 
+			// NICs that aren't linked to a managed network can't be using an OVN network.
+			if nicConfig["network"] == "" {
+				return nil
+			}
+
 			netID, network, _, err := tx.GetNetworkInAnyState(ctx, aclProjectName, nicConfig["network"])
 			if err != nil {
 				return fmt.Errorf("Failed to load network %q: %w", nicConfig["network"], err)
@@ -1207,6 +1225,11 @@ func OVNPortGroupDeleteIfUnused(s *state.State, l logger.Logger, client *ovn.NB,
 			// from. In case DB record is not updated until the update process has completed otherwise
 			// we would still consider it using the ACL.
 			if isIgnoreProfile && ignoreProfile.Name == u.Name && ignoreProfile.Project == u.Project && ignoreUsageNicName == nicName {
+				return nil
+			}
+
+			// NICs that aren't linked to a managed network can't be using an OVN network.
+			if nicConfig["network"] == "" {
 				return nil
 			}
 

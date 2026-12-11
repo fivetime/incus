@@ -24,7 +24,6 @@ import (
 	"github.com/lxc/incus/v7/internal/server/backup"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/operations"
-	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/archive"
 	"github.com/lxc/incus/v7/shared/ioprogress"
@@ -269,7 +268,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 
 	// unpackSubVolume unpacks a subvolume file from a backup tarball file.
 	unpackSubVolume := func(r io.ReadSeeker, unpacker []string, srcFile string, targetPath string) (string, error) {
-		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath, -1)
 		if err != nil {
 			return "", err
 		}
@@ -287,7 +286,7 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			}
 
 			if hdr.Name == srcFile {
-				subVolRecvPath, err := d.receiveSubVolume(tr, targetPath, nil)
+				subVolRecvPath, err := d.receiveSubVolume(&tarStreamReader{tr: tr, name: srcFile}, targetPath, nil)
 				if err != nil {
 					return "", err
 				}
@@ -301,8 +300,9 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 	}
 
 	type btrfsCopyOp struct {
-		src  string
-		dest string
+		src     string
+		volPath string
+		path    string
 	}
 
 	var copyOps []btrfsCopyOp
@@ -343,8 +343,9 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			}
 
 			copyOps = append(copyOps, btrfsCopyOp{
-				src:  unpackedSubVolPath,
-				dest: subVolTargetPath,
+				src:     unpackedSubVolPath,
+				volPath: v.MountPath(),
+				path:    subVol.Path,
 			})
 		}
 
@@ -407,11 +408,17 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			return nil, nil, err
 		}
 
+		// Earlier subvolumes are in place by now and may hold symlinks.
+		dest, err := d.subvolumePath(copyOp.volPath, copyOp.path)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		// Clear the target for the subvol to use.
-		_ = os.Remove(copyOp.dest)
+		_ = os.Remove(dest)
 
 		// Move unpacked subvolume into its final location.
-		err = os.Rename(copyOp.src, copyOp.dest)
+		err = os.Rename(copyOp.src, dest)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -428,7 +435,11 @@ func (d *btrfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcDat
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
+		path, err := d.subvolumePath(v.MountPath(), subVol.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+
 		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": path})
 		err = d.setSubvolumeReadonlyProperty(path, true)
 		if err != nil {
@@ -599,25 +610,32 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 		// Reset list of snapshots which are to be received.
 		volTargetArgs.Snapshots = []*migration.Snapshot{}
 
-		// Map of local subvolumes with their received UUID.
+		originUUIDs, err := d.getSubVolumeOriginUUIDs(vol.pool)
+		if err != nil {
+			return err
+		}
+
+		// Map of local snapshots with the UUID identifying them in a send stream.
 		localSubvolumes := make(map[string]string)
 
 		for _, snap := range snapshots {
 			snapVol, _ := vol.NewSnapshot(snap)
 
-			receivedUUID, err := d.getSubVolumeReceivedUUID(snapVol)
-			if err != nil {
-				return err
-			}
-
-			localSubvolumes[snap] = receivedUUID
+			localSubvolumes[snap] = originUUIDs[snapVol.MountPath()]
 		}
 
-		// Figure out which snapshots need to be copied by comparing the UUIDs and received UUIDs from the migration header.
+		// Snapshots the source can use as parents of incremental streams.
+		heldSnapshots := []string{}
+
+		// Figure out which snapshots need to be copied by comparing the UUIDs from the migration header.
 		for _, migrationSnap := range migrationHeader.Subvolumes {
-			receivedUUID, ok := localSubvolumes[migrationSnap.Snapshot]
-			// Skip this snapshot as it exists on both the source and target, and has the same GUID.
-			if ok && receivedUUID == migrationSnap.UUID {
+			originUUID, ok := localSubvolumes[migrationSnap.Snapshot]
+			// Skip this snapshot as it exists on both the source and target with the same origin.
+			if ok && originUUID == migrationSnap.UUID {
+				if migrationSnap.Path == "/" {
+					heldSnapshots = append(heldSnapshots, migrationSnap.Snapshot)
+				}
+
 				continue
 			}
 
@@ -630,10 +648,10 @@ func (d *btrfs) CreateVolumeFromMigration(vol Volume, conn io.ReadWriteCloser, v
 				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, &migration.Snapshot{Name: &migrationSnap.Snapshot})
 			}
 
-			syncSubvolumes = append(syncSubvolumes, BTRFSSubVolume{Path: migrationSnap.Path, Snapshot: migrationSnap.Snapshot, UUID: migrationSnap.UUID})
+			syncSubvolumes = append(syncSubvolumes, migrationSnap)
 		}
 
-		migrationHeader = BTRFSMetaDataHeader{Subvolumes: syncSubvolumes}
+		migrationHeader = BTRFSMetaDataHeader{Subvolumes: syncSubvolumes, Held: heldSnapshots}
 
 		headerJSON, err := json.Marshal(migrationHeader)
 		if err != nil {
@@ -671,7 +689,8 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 
 	type btrfsCopyOp struct {
 		src          string
-		dest         string
+		volPath      string
+		path         string
 		receivedUUID string
 		snapshot     bool
 	}
@@ -723,7 +742,8 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 			// Record the copy operations we need to do after having received all subvolumes.
 			copyOps = append(copyOps, btrfsCopyOp{
 				src:          subVolRecvPath,
-				dest:         subVolTargetPath,
+				volPath:      v.MountPath(),
+				path:         subVol.Path,
 				receivedUUID: UUID,
 				snapshot:     snapName != "",
 			})
@@ -789,24 +809,30 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 			return err
 		}
 
+		// Earlier subvolumes are in place by now and may hold symlinks.
+		dest, err := d.subvolumePath(op.volPath, op.path)
+		if err != nil {
+			return err
+		}
+
 		// Clear the target. os.Remove can't remove an existing same-named subvolume.
-		if d.isSubvolume(op.dest) {
-			err = d.deleteSubvolume(op.dest, true)
+		if d.isSubvolume(dest) {
+			err = d.deleteSubvolume(dest, true)
 			if err != nil {
 				return err
 			}
 		} else {
-			_ = os.Remove(op.dest)
+			_ = os.Remove(dest)
 		}
 
-		err = os.Rename(op.src, op.dest)
+		err = os.Rename(op.src, dest)
 		if err != nil {
 			return err
 		}
 
 		// Remove the received subvolumes on failure so that a retry doesn't find them.
 		if !volTargetArgs.Refresh {
-			reverter.Add(func() { _ = d.deleteSubvolume(op.dest, true) })
+			reverter.Add(func() { _ = d.deleteSubvolume(dest, true) })
 		}
 
 		// Restore the "Received UUID" field which was cleared when making the subvolume
@@ -815,7 +841,7 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 		// Only snapshots are ever used as such parents, so leave the main volume cleared
 		// to avoid ending up with a read-write subvolume holding a received UUID.
 		if op.snapshot {
-			err = setReceivedUUID(op.dest, op.receivedUUID)
+			err = setReceivedUUID(dest, op.receivedUUID)
 			if err != nil {
 				return fmt.Errorf("Failed setting received UUID: %w", err)
 			}
@@ -833,7 +859,11 @@ func (d *btrfs) createVolumeFromMigrationOptimized(vol Volume, conn io.ReadWrite
 			v, _ = vol.NewSnapshot(subVol.Snapshot)
 		}
 
-		path := filepath.Join(v.MountPath(), subVol.Path)
+		path, err := d.subvolumePath(v.MountPath(), subVol.Path)
+		if err != nil {
+			return err
+		}
+
 		d.logger.Debug("Setting subvolume readonly", logger.Ctx{"name": v.name, "path": path})
 		err = d.setSubvolumeReadonlyProperty(path, true)
 		if err != nil {
@@ -1407,6 +1437,11 @@ func (d *btrfs) GetVolumeDiskPath(vol Volume) (string, error) {
 	return genericVFSGetVolumeDiskPath(vol)
 }
 
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *btrfs) GetVolumeDiskSize(vol Volume) (int64, error) {
+	return genericVFSGetVolumeDiskSize(vol)
+}
+
 // ListVolumes returns a list of volumes in storage pool.
 func (d *btrfs) ListVolumes() ([]Volume, error) {
 	return genericVFSListVolumes(d)
@@ -1584,6 +1619,9 @@ func (d *btrfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *l
 		d.logger.Debug("Sent migration meta data header", logger.Ctx{"name": vol.name})
 	}
 
+	// Snapshots the target holds, nil when it doesn't report them.
+	var heldSnapshots []string
+
 	if volSrcArgs.Refresh && slices.Contains(volSrcArgs.MigrationType.Features, migration.BTRFSFeatureSubvolumeUUIDs) {
 		migrationHeader = &BTRFSMetaDataHeader{}
 
@@ -1612,12 +1650,14 @@ func (d *btrfs) MigrateVolume(vol Volume, conn io.ReadWriteCloser, volSrcArgs *l
 				volSrcArgs.Snapshots = append(volSrcArgs.Snapshots, snap.Snapshot)
 			}
 		}
+
+		heldSnapshots = migrationHeader.Held
 	}
 
-	return d.migrateVolumeOptimized(vol, conn, volSrcArgs, migrationHeader.Subvolumes, op)
+	return d.migrateVolumeOptimized(vol, conn, volSrcArgs, migrationHeader.Subvolumes, heldSnapshots, op)
 }
 
-func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volSrcArgs *localMigration.VolumeSourceArgs, subvolumes []BTRFSSubVolume, op *operations.Operation) error {
+func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volSrcArgs *localMigration.VolumeSourceArgs, subvolumes []BTRFSSubVolume, heldSnapshots []string, op *operations.Operation) error {
 	// sendVolume sends a volume and its subvolumes (if negotiated subvolumes feature) to recipient.
 	sendVolume := func(v Volume, sourcePrefix string, parentPrefix string) error {
 		snapName := "" // Default to empty (sending main volume) from migrationHeader.Subvolumes.
@@ -1702,24 +1742,37 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 	lastVolPath := "" // Used as parent for differential transfers.
 
 	if !vol.IsSnapshot() && !volSrcArgs.VolumeOnly {
-		snapshots, err := vol.Snapshots(op)
+		// Snapshots in creation order, as parents must come from earlier in the chain.
+		snapshots, err := d.volumeSnapshotsSorted(vol, op)
 		if err != nil {
 			return err
 		}
 
-		if volSrcArgs.Refresh {
-			for i, snap := range snapshots {
-				if i == 0 {
+		// Older targets don't report what they hold, so assume any snapshot not being sent is held.
+		if volSrcArgs.Refresh && heldSnapshots == nil {
+			for _, snapName := range snapshots {
+				if !slices.Contains(volSrcArgs.Snapshots, snapName) {
+					heldSnapshots = append(heldSnapshots, snapName)
+				}
+			}
+		}
+
+		// Only a snapshot the target holds can be the parent of an incremental stream.
+		parentPath := func(from int) string {
+			for i := from; i >= 0; i-- {
+				if !slices.Contains(heldSnapshots, snapshots[i]) {
 					continue
 				}
 
-				_, snapName, _ := api.GetParentAndSnapshotName(snap.name)
-
-				if len(volSrcArgs.Snapshots) > 0 && snapName == volSrcArgs.Snapshots[0] {
-					lastVolPath = snapshots[i-1].MountPath()
-					break
-				}
+				snapVol, _ := vol.NewSnapshot(snapshots[i])
+				return snapVol.MountPath()
 			}
+
+			return ""
+		}
+
+		if volSrcArgs.Refresh && len(volSrcArgs.Snapshots) > 0 {
+			lastVolPath = parentPath(slices.Index(snapshots, volSrcArgs.Snapshots[0]) - 1)
 		}
 
 		for _, snapName := range volSrcArgs.Snapshots {
@@ -1732,25 +1785,12 @@ func (d *btrfs) migrateVolumeOptimized(vol Volume, conn io.ReadWriteCloser, volS
 			lastVolPath = snapVol.MountPath()
 		}
 
-		// Only a snapshot the target still holds, not one being re-sent, can be the main volume's btrfs parent.
+		// The main volume can only build on a snapshot known to match the target's copy.
 		if volSrcArgs.Refresh {
 			lastVolPath = ""
 
 			if slices.Contains(volSrcArgs.MigrationType.Features, migration.BTRFSFeatureSubvolumeUUIDs) {
-				resent := make(map[string]struct{}, len(volSrcArgs.Snapshots))
-				for _, snapName := range volSrcArgs.Snapshots {
-					resent[snapName] = struct{}{}
-				}
-
-				for i := len(snapshots) - 1; i >= 0; i-- {
-					_, snapName, _ := api.GetParentAndSnapshotName(snapshots[i].name)
-
-					_, ok := resent[snapName]
-					if !ok {
-						lastVolPath = snapshots[i].MountPath()
-						break
-					}
-				}
+				lastVolPath = parentPath(len(snapshots) - 1)
 			}
 		}
 	}
@@ -1855,35 +1895,10 @@ func (d *btrfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, b
 
 		args = append(args, path)
 
-		// Create temporary file to store output of btrfs send.
-		backupsPath := internalUtil.VarPath("backups")
-		tmpFile, err := os.CreateTemp(backupsPath, fmt.Sprintf("%s_btrfs", backup.WorkingDirPrefix))
-		if err != nil {
-			return fmt.Errorf("Failed to open temporary file for BTRFS backup: %w", err)
-		}
+		// Stream the subvolume to the backup.
+		d.logger.Debug("Generating optimized volume file", logger.Ctx{"sourcePath": path, "parent": parent, "name": fileName})
 
-		defer logger.WarnOnErrorExcept(tmpFile.Close, []error{os.ErrClosed}, "Failed to close temporary file")
-		defer logger.WarnOnError(func() error { return os.Remove(tmpFile.Name()) }, "Failed to remove temporary file")
-
-		// Write the subvolume to the file.
-		d.logger.Debug("Generating optimized volume file", logger.Ctx{"sourcePath": path, "parent": parent, "file": tmpFile.Name(), "name": fileName})
-		err = subprocess.RunCommandWithFds(context.TODO(), nil, tmpFile, "btrfs", args...)
-		if err != nil {
-			return err
-		}
-
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = writer.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
-		if err != nil {
-			return err
-		}
-
-		return tmpFile.Close()
+		return backupStreamCommand(writer, fileName, "btrfs", args...)
 	}
 
 	// addVolume adds a volume and its subvolumes to backup file.

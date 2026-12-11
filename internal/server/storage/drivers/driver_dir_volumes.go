@@ -497,6 +497,11 @@ func (d *dir) GetVolumeDiskPath(vol Volume) (string, error) {
 	return genericVFSGetVolumeDiskPath(vol)
 }
 
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *dir) GetVolumeDiskSize(vol Volume) (int64, error) {
+	return genericVFSGetVolumeDiskSize(vol)
+}
+
 // ListVolumes returns a list of volumes in storage pool.
 func (d *dir) ListVolumes() ([]Volume, error) {
 	return genericVFSListVolumes(d)
@@ -612,7 +617,7 @@ func (d *dir) CreateVolumeSnapshot(snapVol Volume, op *operations.Operation) err
 			return err
 		}
 
-		err = copyDevice(srcDevPath, targetDevPath)
+		err = copyDevice(srcDevPath, targetDevPath, true)
 		if err != nil {
 			return err
 		}
@@ -752,7 +757,7 @@ func (d *dir) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 			return err
 		}
 
-		err = copyDevice(srcDevPath, targetDevPath)
+		err = copyDevice(srcDevPath, targetDevPath, true)
 		if err != nil {
 			return err
 		}

@@ -217,6 +217,7 @@ natively
 NDP
 NetBSD
 netmask
+NetworkManager
 NFS
 NIC
 NIC's
@@ -380,6 +381,7 @@ UFW
 UI
 UID
 UIDs
+UKI
 uncomment
 unconfigured
 unevictable
@@ -391,6 +393,7 @@ unmount
 unmounting
 unmounts
 untagged
+untrusted
 uplink
 uptime
 URI

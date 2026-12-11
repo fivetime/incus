@@ -851,7 +851,7 @@ func (d *ceph) deleteVolumeRelease(vol Volume, volumeLocked bool, op *operations
 
 // hasVolume indicates whether a specific RBD volume exists on the storage pool.
 func (d *ceph) hasVolume(rbdVolumeName string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.TODO(), 30*time.Second)
 	defer cancel()
 
 	_, err := subprocess.RunCommandContext(
@@ -1104,6 +1104,15 @@ func (d *ceph) UpdateVolume(vol Volume, changedConfig map[string]string) error {
 	return d.updateVolume(vol, changedConfig)
 }
 
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *ceph) GetVolumeDiskSize(vol Volume) (int64, error) {
+	if !IsContentBlock(vol.contentType) {
+		return -1, ErrNotSupported
+	}
+
+	return d.getVolumeSize(d.getRBDVolumeName(vol, "", true))
+}
+
 // GetVolumeUsage returns the disk space used by the volume.
 func (d *ceph) GetVolumeUsage(vol Volume) (int64, error) {
 	isSnap := vol.IsSnapshot()
@@ -1304,8 +1313,9 @@ func (d *ceph) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, o
 				return fmt.Errorf("Block volumes cannot be shrunk: %w", ErrCannotBeShrunk)
 			}
 
-			if inUse {
-				return ErrInUse // We don't allow online resizing of block volumes.
+			// NBD devices don't reflect the new size until reconnected, preventing online growth.
+			if inUse && strings.HasPrefix(devPath, "/dev/nbd") {
+				return ErrInUse
 			}
 		}
 
@@ -1488,11 +1498,15 @@ func (d *ceph) MountVolume(vol Volume, op *operations.Operation) error {
 			}
 
 			// VM config volumes are small and unmounted while stopped, so repair them when needed.
-			if vol.volType == VolumeTypeVM {
+			if vol.volType == VolumeTypeVM && !vol.mountReadOnly {
 				fsckIfErrors(volDevPath, fsType)
 			}
 
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
+			if vol.mountReadOnly {
+				mountFlags |= unix.MS_RDONLY
+			}
+
 			err = TryMount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
 			if err != nil {
 				return err

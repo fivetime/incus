@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -116,6 +115,10 @@ Unless specified through a prefix, all volume operations affect "custom" (user c
 	// Import
 	storageVolumeImportCmd := cmdStorageVolumeImport{global: c.global, storage: c.storage, storageVolume: c}
 	cmd.AddCommand(storageVolumeImportCmd.command())
+
+	// Import URL
+	storageVolumeImportURLCmd := cmdStorageVolumeImportURL{global: c.global, storage: c.storage, storageVolume: c}
+	cmd.AddCommand(storageVolumeImportURLCmd.command())
 
 	// Info
 	storageVolumeInfoCmd := cmdStorageVolumeInfo{global: c.global, storage: c.storage, storageVolume: c}
@@ -1263,6 +1266,85 @@ func (c *cmdStorageVolumeGet) run(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// Import URL.
+type cmdStorageVolumeImportURL struct {
+	global        *cmdGlobal
+	storage       *cmdStorage
+	storageVolume *cmdStorageVolume
+}
+
+var cmdStorageVolumeImportURLUsage = u.Usage{u.Pool.Remote(), u.URL, u.NewName(u.Volume).Optional()}
+
+func (c *cmdStorageVolumeImportURL) command() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Use = cli.U("import-url", cmdStorageVolumeImportURLUsage...)
+	cmd.Short = i18n.G("Import custom storage volumes from a URL")
+	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(`Import custom storage volumes from a URL.
+
+The server downloads the backup directly, no data goes through the client.`))
+	cmd.Example = cli.FormatSection("", i18n.G(`incus storage volume import-url default https://example.com/backup0.tar.gz myvol
+    Create a new custom volume by having the server download backup0.tar.gz`))
+	cli.AddStringFlag(cmd.Flags(), &c.storage.flagTarget, "target", "", "", i18n.G("Cluster member name"))
+	cmd.RunE = c.run
+
+	cmd.ValidArgsFunction = func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if len(args) == 0 {
+			return c.global.cmpStoragePools(toComplete)
+		}
+
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	return cmd
+}
+
+func (c *cmdStorageVolumeImportURL) run(cmd *cobra.Command, args []string) error {
+	parsed, err := c.global.Parse(cmdStorageVolumeImportURLUsage, cmd, args)
+	if err != nil {
+		return err
+	}
+
+	d := parsed[0].RemoteServer
+	poolName := parsed[0].RemoteObject.String
+	sourceURL := parsed[1].String
+	volName := parsed[2].String
+
+	// Use the provided target.
+	if c.storage.flagTarget != "" {
+		d = d.UseTarget(c.storage.flagTarget)
+	}
+
+	progress := cli.ProgressRenderer{
+		Format: i18n.G("Importing custom volume: %s"),
+		Quiet:  c.global.flagQuiet,
+	}
+
+	createArgs := incus.StorageVolumeBackupArgs{
+		Name:   volName,
+		Source: &api.BackupSource{Type: "url", URL: sourceURL},
+	}
+
+	op, err := d.CreateStoragePoolVolumeFromBackup(poolName, createArgs)
+	if err != nil {
+		return err
+	}
+
+	_, err = op.AddHandler(progress.UpdateOp)
+	if err != nil {
+		progress.Done("")
+		return err
+	}
+
+	err = cli.CancelableWait(op, &progress)
+	if err != nil {
+		progress.Done("")
+		return err
+	}
+
+	progress.Done("")
+	return nil
+}
+
 // Info.
 type cmdStorageVolumeInfo struct {
 	global        *cmdGlobal
@@ -1883,9 +1965,6 @@ func (c *cmdStorageVolumeSet) command() *cobra.Command {
 	cmd.Short = i18n.G("Set storage volume configuration keys")
 	cmd.Long = cli.FormatSection(color.DescriptionPrefix, i18n.G(
 		`Set storage volume configuration keys
-
-For backward compatibility, a single configuration key may still be set with:
-    incus storage volume set [<remote>:]<pool> [<type>/]<volume> <key> <value>
 
 If the type is not specified, Incus assumes the type is "custom".
 Supported values for type are "custom", "container" and "virtual-machine".`,
@@ -2539,7 +2618,7 @@ func (c *cmdStorageVolumeNBD) Command() *cobra.Command {
 		`NBD access to a block storage volume`,
 	))
 
-	cli.AddStringFlag(cmd.Flags(), &c.flagAddress, "address", "", "", i18n.G("Specific address to listen on"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagAddress, "address", "", "", i18n.G("Specific address to listen on (TCP address or unix socket path)"))
 	cli.AddBoolFlag(cmd.Flags(), &c.flagWritable, "writable", i18n.G("Get write access to the disk"))
 
 	cmd.RunE = c.Run
@@ -2579,59 +2658,25 @@ func (c *cmdStorageVolumeNBD) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Proxy to a local listener.
-	listenAddr := c.flagAddress
-
-	if listenAddr == "" {
-		listenAddr = "127.0.0.1:0" // Listen on a random local port if not specified.
-	}
-
-	listener, err := net.Listen("tcp", listenAddr)
+	listener, err := nbdListen(c.global.conf, c.flagAddress)
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to listen for connection: %w"), err)
 	}
 
+	defer func() { _ = listener.Close() }()
+
 	fmt.Printf(i18n.G("NBD listening on %v")+"\n", listener.Addr())
 
-	// Wait for a connection.
-	nConn, err := listener.Accept()
-	if err != nil {
-		return fmt.Errorf(i18n.G("Failed to accept incoming connection: %w"), err)
+	// Serve one client at a time, each one gets its own session.
+	for {
+		// Wait for a connection.
+		nConn, err := listener.Accept()
+		if err != nil {
+			return fmt.Errorf(i18n.G("Failed to accept incoming connection: %w"), err)
+		}
+
+		nbdProxy(nConn, func() (net.Conn, error) {
+			return d.GetStoragePoolVolumeBlockNBDConn(poolName, volType, volName, incus.StorageVolumeNBDPost{Writable: c.flagWritable})
+		})
 	}
-
-	defer logger.WarnOnError(nConn.Close, "Failed to close connection")
-
-	fmt.Printf(i18n.G("NBD client connected %q")+"\n", nConn.RemoteAddr())
-	defer fmt.Printf(i18n.G("NBD client disconnected %q")+"\n", nConn.RemoteAddr())
-
-	// Connect to NBD.
-	conn, err := d.GetStoragePoolVolumeBlockNBDConn(poolName, volType, volName, incus.StorageVolumeNBDPost{Writable: c.flagWritable})
-	if err != nil {
-		return fmt.Errorf(i18n.G("NBD connection failed: %v")+"\n", err)
-	}
-
-	defer logger.WarnOnError(conn.Close, "Failed to close connection")
-
-	// Proxy the traffic.
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-
-		_, _ = util.SafeCopy(conn, nConn)
-		_ = conn.Close()
-		_ = nConn.Close()
-	}()
-
-	go func() {
-		defer wg.Done()
-
-		_, _ = util.SafeCopy(nConn, conn)
-		_ = conn.Close()
-		_ = nConn.Close()
-	}()
-
-	wg.Wait()
-
-	return nil
 }

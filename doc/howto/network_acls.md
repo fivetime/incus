@@ -2,7 +2,7 @@
 # How to configure network ACLs
 
 ```{note}
-Network ACLs are available for the {ref}`OVN NIC type <nic-ovn>`, the {ref}`network-ovn` and the {ref}`network-bridge` (with some exceptions, see {ref}`network-acls-bridge-limitations`).
+Network ACLs are available for the {ref}`OVN NIC type <nic-ovn>`, the {ref}`network-ovn`, the {ref}`network-bridge` (with some exceptions, see {ref}`network-acls-bridge-limitations`) and the {ref}`routed NIC type <nic-routed>` (see {ref}`network-acls-routed-limitations`).
 ```
 
 Network {abbr}`ACLs (Access Control Lists)` define traffic rules that allow controlling network access between different instances connected to the same network, and access to and from other networks.
@@ -50,6 +50,11 @@ Each ACL contains two lists of rules:
 
 - *Ingress* rules apply to inbound traffic going towards the NIC.
 - *Egress* rules apply to outbound traffic leaving the NIC.
+
+```{important}
+Traffic that doesn't match any rule is rejected, even when the ACL only contains `drop` or `reject` rules or has no rules at all.
+To block specific traffic and allow everything else, change the {ref}`default action <network-acls-defaults>` to `allow`.
+```
 
 To add a rule to an ACL, use the following command, where `<direction>` can be either `ingress` or `egress`:
 
@@ -231,5 +236,23 @@ When using network ACLs with a bridge network, be aware of the following limitat
   This means they can only be used to apply network policies for traffic going to or from external networks.
   They cannot be used for to create {spellexception}`intra-bridge` firewalls, thus firewalls that control traffic between instances connected to the same bridge, except when ACLs are applied directly to the NIC device. In that case the `reject` ACL rules applied to the ingress traffic are converted to `drop` to address `nftables` limitation.
 - {ref}`ACL groups and network selectors <network-acls-selectors>` are not supported.
+- ACLs cannot be applied directly to a NIC device that is connected to an Open vSwitch bridge (`bridge.driver=openvswitch` or an unmanaged Open vSwitch bridge).
+  The traffic of such a NIC bypasses the `nftables` bridge rules, so Incus refuses to set `security.acls` on it and refuses to start an instance that has it set.
 - Baseline network service rules are added before ACL rules (in their respective INPUT/OUTPUT chains), because we cannot differentiate between INPUT/OUTPUT and FORWARD traffic once we have jumped into the ACL chain.
   Because of this, ACL rules cannot be used to block baseline service rules.
+- Traffic belonging to an established connection is allowed ahead of the ACL rules, and connections are tracked for the host as a whole.
+  The rules therefore rely on instances not being able to send traffic from an address that isn't theirs.
+  Enable `security.ipv4_filtering` and `security.ipv6_filtering` on the NICs of instances that you do not trust and that share a bridge with instances protected by ACLs.
+
+(network-acls-routed-limitations)=
+## Routed NIC limitations
+
+A routed NIC has no network, so its ACLs are set on the NIC (or in a profile) and come from the instance's effective network project.
+The rules are applied with `nftables` on the host side of the NIC, and cover traffic to and from the host as well as traffic routed through it.
+When using network ACLs with a routed NIC, be aware of the following limitations:
+
+- {ref}`ACL groups and network selectors <network-acls-selectors>` are not supported.
+- Neighbor discovery, multicast listener reports and ICMP error messages between the instance and the host side of the NIC are always allowed, so the link keeps working.
+  Pinging the gateway (`169.254.0.1` or `fe80::1`) needs an egress rule like any other traffic.
+- `reject` rules for ingress traffic, and the default ingress action `reject`, drop the traffic instead.
+- `allow-stateless` is not supported.

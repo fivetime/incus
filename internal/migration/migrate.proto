@@ -128,6 +128,10 @@ message MigrationHeader {
 	/* Upstream numbers this field 17, which this fork uses for sharedStorage,
 	 * so the fork moves it like blockFeatures. */
 	optional bool				dirtyBitmaps		= 21;
+
+	/* Upstream numbers this field 18, which this fork uses for cephDriver,
+	 * so the fork moves it like blockFeatures. */
+	optional string				uuid			= 22;
 }
 
 message MigrationControl {

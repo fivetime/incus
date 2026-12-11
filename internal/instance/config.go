@@ -9,15 +9,58 @@ import (
 	"strings"
 	"time"
 
+	"github.com/flosch/pongo2/v6"
+
 	scriptletLoad "github.com/lxc/incus/v7/internal/server/scriptlet/load"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/units"
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
+// IsSnapshotPattern checks that a snapshot name pattern is a valid template.
+func IsSnapshotPattern(value string) error {
+	_, err := pongo2.FromString(value)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot pattern: %w", err)
+	}
+
+	return nil
+}
+
 // IsUserConfig returns true if the config key is a user configuration.
 func IsUserConfig(key string) bool {
 	return strings.HasPrefix(key, "user.")
+}
+
+// isSyscallList validates a list of syscall names, each with an optional seccomp action other than notify.
+func isSyscallList(value string) error {
+	for line := range strings.SplitSeq(value, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+
+		if !isSyscallName(fields[0]) {
+			return fmt.Errorf("Invalid syscall name %q", fields[0])
+		}
+
+		if len(fields) > 1 && !slices.Contains([]string{"allow", "errno", "kill", "trap", "log"}, fields[1]) {
+			return fmt.Errorf("Invalid syscall action %q", fields[1])
+		}
+	}
+
+	return nil
+}
+
+// isSyscallName checks that a string is made of the characters found in a syscall name.
+func isSyscallName(name string) bool {
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // isNvidiaConfigValue rejects line breaks that would allow injecting arbitrary directives into the generated LXC configuration.
@@ -464,7 +507,7 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 	//  defaultdesc: `snap%d`
 	//  liveupdate: no
 	//  shortdesc: Template for the snapshot name
-	"snapshots.pattern": validate.IsAny,
+	"snapshots.pattern": IsSnapshotPattern,
 
 	// gendoc:generate(entity=instance, group=snapshots, key=snapshots.expiry)
 	// Specify an expression like `1M 2H 3d 4w 5m 6y`.
@@ -958,13 +1001,14 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 
 	// gendoc:generate(entity=instance, group=nvidia, key=nvidia.driver.capabilities)
 	// The specified driver capabilities are used to set `libnvidia-container NVIDIA_DRIVER_CAPABILITIES`.
+	// This is a comma-separated list of `compute`, `compat32`, `display`, `graphics`, `ngx`, `utility` and `video`, or `all`.
 	// ---
 	//  type: string
 	//  defaultdesc: `compute,utility`
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: What driver capabilities the instance needs
-	"nvidia.driver.capabilities": isNvidiaConfigValue,
+	"nvidia.driver.capabilities": validate.Optional(isNvidiaConfigValue, validate.IsListOf(validate.IsOneOf("all", "compute", "compat32", "display", "graphics", "ngx", "utility", "video"))),
 
 	// gendoc:generate(entity=instance, group=nvidia, key=nvidia.require.cuda)
 	// The specified version expression is used to set `libnvidia-container NVIDIA_REQUIRE_CUDA`.
@@ -1189,12 +1233,12 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to allow
-	"security.syscalls.allow": validate.IsAny,
+	"security.syscalls.allow": isSyscallList,
 
 	// Legacy configuration keys (old names).
 	"security.syscalls.blacklist_default": validate.Optional(validate.IsBool),
 	"security.syscalls.blacklist_compat":  validate.Optional(validate.IsBool),
-	"security.syscalls.blacklist":         validate.IsAny,
+	"security.syscalls.blacklist":         isSyscallList,
 
 	// gendoc:generate(entity=instance, group=security, key=security.syscalls.deny_default)
 	//
@@ -1225,7 +1269,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to deny
-	"security.syscalls.deny": validate.IsAny,
+	"security.syscalls.deny": isSyscallList,
 
 	// gendoc:generate(entity=instance, group=security, key=security.syscalls.intercept.bpf)
 	//
@@ -1383,7 +1427,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  shortdesc: Whether to handle the `sysinfo` system call
 	"security.syscalls.intercept.sysinfo": validate.Optional(validate.IsBool),
 
-	"security.syscalls.whitelist": validate.IsAny,
+	"security.syscalls.whitelist": isSyscallList,
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.container.oci)
 	//
@@ -1424,6 +1468,15 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 
 // InstanceConfigKeysVM is a map of config key to validator. (keys applying to VM only).
 var InstanceConfigKeysVM = map[string]func(value string) error{
+	// gendoc:generate(entity=instance, group=boot, key=boot.kernel.cmdline)
+	// This overrides the command line passed to a kernel booted directly from the configuration volume.
+	// ---
+	//  type: string
+	//  liveupdate: no
+	//  condition: virtual machine
+	//  shortdesc: Command-line arguments to pass to the kernel
+	"boot.kernel.cmdline": validate.IsAny,
+
 	// gendoc:generate(entity=instance, group=boot, key=boot.pxe)
 	// This controls IPv4 and IPv6 PXE support in the UEFI firmware of the virtual machine.
 	//
@@ -1734,7 +1787,7 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	// ---
 	//  type: string
 	//  shortdesc: Network device MAC address
-	"hwaddr": validate.IsAny,
+	"hwaddr": validate.Optional(validate.IsHardwareAddress),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.io.bus)
 	// The IO bus stores the actual IO bus being used, checked in case `io.bus=auto`.
@@ -1776,7 +1829,7 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	// ---
 	//  type: string
 	//  shortdesc: Network device original MAC
-	"last_state.hwaddr": validate.IsAny,
+	"last_state.hwaddr": validate.Optional(validate.IsHardwareAddress),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.ip_addresses)
 	// Comma-separated list of the last used IP addresses of the network device.
@@ -1784,6 +1837,13 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	//  type: string
 	//  shortdesc: Last used IP addresses
 	"last_state.ip_addresses": validate.IsListOf(validate.IsNetworkAddress),
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.kind)
+	// The kind of physical device that was moved into an instance.
+	// ---
+	//  type: string
+	//  shortdesc: Network device original kind
+	"last_state.kind": validate.IsAny,
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.mtu)
 	// The original MTU that was used when moving a physical device into an instance.
@@ -1839,7 +1899,7 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	// ---
 	//  type: string
 	//  shortdesc: SR-IOV virtual function original MAC
-	"last_state.vf.hwaddr": validate.IsAny,
+	"last_state.vf.hwaddr": validate.Optional(validate.IsHardwareAddress),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.vf.id)
 	// The ID used when moving a VF into an instance.
@@ -2263,6 +2323,10 @@ func InstanceIncludeWhenCopying(configKey string, remoteCopy bool, stateful bool
 
 	if configKey == "volatile.last_state.idmap" && !remoteCopy {
 		return true // Include volatile.last_state.idmap when doing local copy to avoid needless remapping.
+	}
+
+	if configKey == "volatile.vm.rtc_adjustment" || configKey == "volatile.vm.rtc_offset" {
+		return true // The guest's clock depends on its RTC correction.
 	}
 
 	if stateful && IsVMBootStateKey(configKey) {

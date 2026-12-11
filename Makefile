@@ -47,6 +47,18 @@ client:
 	$(GO) install -v -tags "$(TAG_SQLITE3)" $(DEBUG) ./cmd/incus
 	@echo "Incus client built successfully"
 
+.PHONY: client-static
+# doc: Build a static Incus client with the translation catalogs embedded
+client-static: catalogs
+	CGO_ENABLED=0 $(GO) install -v -tags netgo ./cmd/incus
+	@echo "Incus static client built successfully"
+
+.PHONY: catalogs
+# doc: Generate the translation catalogs embedded in builds without gettext
+catalogs:
+	cd cmd/generate-catalogs && CGO_ENABLED=0 $(GO) build -o $(GOPATH)/bin/generate-catalogs
+	$(GOPATH)/bin/generate-catalogs po po/catalogs
+
 .PHONY: incus-agent
 # doc: Build the Incus agent
 incus-agent:
@@ -142,7 +154,9 @@ ifneq "$(INCUS_OFFLINE)" ""
 	exit 1
 endif
 	$(GO) get -t -v -u ./...
-	$(GO) mod tidy --go=1.26.9
+	# Pin pflag to v1.0.10
+	$(GO) get github.com/spf13/pflag@v1.0.10
+	$(GO) mod tidy --go=1.26.10
 	$(GO) get toolchain@none
 
 	@echo "Dependencies updated"
@@ -358,11 +372,8 @@ update-po:
 .PHONY: update-pot
 # doc: Update POT file
 update-pot:
-ifeq "$(INCUS_OFFLINE)" ""
-	(cd / ; $(GO) install -v -x github.com/snapcore/snapd/i18n/xgettext-go@2.57.1)
-endif
-	xgettext-go -o po/$(DOMAIN).pot --add-comments-tag=TRANSLATORS: --sort-output --package-name=$(DOMAIN) --msgid-bugs-address=lxc-devel@lists.linuxcontainers.org --keyword=i18n.G --keyword-plural=i18n.NG cmd/incus/*.go cmd/incus/color/*.go cmd/incus/usage/*.go shared/cliconfig/*.go
-	sed -i s/CHARSET/UTF-8/ po/$(DOMAIN).pot
+	cd cmd/generate-pot && CGO_ENABLED=0 $(GO) build -o $(GOPATH)/bin/generate-pot
+	$(GOPATH)/bin/generate-pot -o po/$(DOMAIN).pot --package-name=$(DOMAIN) --msgid-bugs-address=lxc-devel@lists.linuxcontainers.org cmd/incus cmd/incus/color cmd/incus/usage shared/cliconfig
 
 .PHONY: build-mo
 # doc! Build MO files

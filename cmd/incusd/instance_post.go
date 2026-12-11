@@ -20,6 +20,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/db/operationtype"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	instanceDrivers "github.com/lxc/incus/v7/internal/server/instance/drivers"
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	"github.com/lxc/incus/v7/internal/server/operations"
@@ -559,10 +560,27 @@ func instancePost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Cross-server instance migration.
+	if req.Target != nil {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.AllowMigrationTarget(tx, projectName)
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
+	// Let an ongoing snapshot finish before the target starts waiting on us.
+	err = instanceDrivers.SnapshotWait(r.Context(), projectName, name)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	ws, err := newMigrationSource(inst, req.Live, req.InstanceOnly, req.AllowInconsistent, "", "", req.Devices, nil, req.Target)
 	if err != nil {
 		return response.InternalError(err)
 	}
+
+	ws.keepPaused = req.KeepPaused
 
 	resources := map[string][]api.URL{}
 	resources["instances"] = []api.URL{*api.NewURL().Path(version.APIVersion, "instances", name)}
@@ -701,8 +719,9 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	// Apply the config overrides.
 	maps.Copy(targetInstInfo.Config, req.Config)
 
-	// If "security.secureboot" has changed, force an NVRAM reset (VMs only).
-	if inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(req.Config["security.secureboot"]) {
+	// If "security.secureboot" is overridden with a new value, force an NVRAM reset (VMs only).
+	secureBoot, ok := req.Config["security.secureboot"]
+	if ok && inst.Type() == instancetype.VM && util.IsTrueOrEmpty(inst.ExpandedConfig()["security.secureboot"]) != util.IsTrueOrEmpty(secureBoot) {
 		targetInstInfo.Config["volatile.apply_nvram"] = "true"
 	}
 
@@ -712,15 +731,6 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 	// Apply the profile overrides.
 	if req.Profiles != nil {
 		targetInstInfo.Profiles = req.Profiles
-	}
-
-	// Enforce project restrictions against the overridden config, as the migration
-	// request can otherwise set restricted keys (e.g. security.privileged, raw.lxc).
-	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
-	})
-	if err != nil {
-		return err
 	}
 
 	// Handle storage pool override.
@@ -744,6 +754,15 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		// Add the device to local config.
 		targetInstInfo.Devices[rootDevKey] = rootDev
+	}
+
+	// Enforce project restrictions against the overridden config, including the
+	// pool override, as the target member doesn't check cluster notifications.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return project.AllowInstanceUpdate(tx, inst.Project().Name, inst.Name(), targetInstInfo.Writable(), inst.LocalConfig())
+	})
+	if err != nil {
+		return err
 	}
 
 	// Handle local changes (name, project, storage).
@@ -878,6 +897,23 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 
 		defer target.Disconnect()
 
+		// Keep the snapshots from changing while the instance gets copied.
+		// A copy to another member goes through a migration which holds its own lock.
+		var moveOp *operationlock.InstanceOperation
+		if sameMember {
+			moveOp, err = operationlock.Create(inst.Project().Name, inst.Name(), op, operationlock.ActionMigrate, false, false)
+			if err != nil {
+				return err
+			}
+
+			// Let an ongoing snapshot finish first.
+			err = instanceDrivers.SnapshotWait(ctx, inst.Project().Name, inst.Name())
+			if err != nil {
+				moveOp.Done(nil)
+				return err
+			}
+		}
+
 		// Create the target instance.
 		destOp, err := target.CreateInstance(api.InstancesPost{
 			Name:        targetInstName,
@@ -891,17 +927,22 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			},
 		})
 		if err != nil {
+			moveOp.Done(nil)
+
 			return fmt.Errorf("Failed requesting instance create on destination: %w", err)
 		}
 
 		// Setup a progress handler.
 		_, err = destOp.AddHandler(progressHandler)
 		if err != nil {
+			moveOp.Done(nil)
+
 			return err
 		}
 
 		// Wait for the migration to complete.
 		err = destOp.Wait()
+		moveOp.Done(nil)
 		if err != nil {
 			return fmt.Errorf("Instance move to destination failed: %w", err)
 		}
@@ -1005,6 +1046,12 @@ func migrateInstance(ctx context.Context, s *state.State, inst instance.Instance
 			if err != nil {
 				return err
 			}
+		}
+
+		// Let an ongoing snapshot finish before the target starts waiting on us.
+		err = instanceDrivers.SnapshotWait(ctx, inst.Project().Name, inst.Name())
+		if err != nil {
+			return err
 		}
 
 		// Get the current instance snapshot list.

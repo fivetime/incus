@@ -150,6 +150,11 @@ func createApp() (*cobra.Command, *cmdGlobal, error) {
 	// Initialize colors.
 	color.Init(conf.Defaults.NoColor)
 
+	// Disable our backquote hack when using autocompletion.
+	if len(os.Args) > 1 && os.Args[1] == cobra.ShellCompRequestCmd {
+		cli.DisableBackquotePrefixes = true
+	}
+
 	// Setup the parser.
 	app := &cobra.Command{}
 	app.Use = "incus"
@@ -174,7 +179,7 @@ Custom commands can be defined through aliases, use "incus alias" to control tho
 	app.PersistentFlags().BoolVar(&globalCmd.flagVersion, "version", false, i18n.G("Print version number"))
 	app.PersistentFlags().BoolVarP(&globalCmd.flagHelp, "help", "h", false, i18n.G("Print help"))
 	app.PersistentFlags().BoolVar(&globalCmd.flagForceLocal, "force-local", false, i18n.G("Force using the local unix socket"))
-	app.PersistentFlags().StringVar(&globalCmd.flagProject, "project", "", i18n.G("Override the source project")+"``")
+	app.PersistentFlags().StringVar(&globalCmd.flagProject, "project", "", cli.AddBackquotePrefix(i18n.G("Override the source project")))
 	app.PersistentFlags().BoolVar(&globalCmd.flagLogDebug, "debug", false, i18n.G("Show all debug messages"))
 	app.PersistentFlags().BoolVarP(&globalCmd.flagLogVerbose, "verbose", "v", false, i18n.G("Show all information messages"))
 	app.PersistentFlags().BoolVarP(&globalCmd.flagQuiet, "quiet", "q", false, i18n.G("Don't show progress information"))
@@ -552,6 +557,15 @@ func (c *cmdGlobal) preRun(cmd *cobra.Command, _ []string) error {
 
 	c.confPath = c.conf.ConfigPath("config.yml")
 
+	// Create the config dir so that we don't get in here again for this user.
+	if !c.flagForceLocal && !util.PathExists(c.confPath) {
+		err = os.MkdirAll(c.conf.ConfigDir, 0o750)
+		if err != nil {
+			// Treat an unwritable config dir like a missing one.
+			c.flagForceLocal = true
+		}
+	}
+
 	// Set cache directory in config.
 	c.conf.CacheDir = cachePath
 
@@ -574,12 +588,6 @@ func (c *cmdGlobal) preRun(cmd *cobra.Command, _ []string) error {
 	// if the server has been properly configured.  Don't display the message if the var path
 	// does not exist (server missing), as the user may be targeting a remote daemon.
 	if !c.flagForceLocal && !util.PathExists(c.confPath) {
-		// Create the config dir so that we don't get in here again for this user.
-		err = os.MkdirAll(c.conf.ConfigDir, 0o750)
-		if err != nil {
-			return err
-		}
-
 		// Handle local servers.
 		if util.PathExists(internalUtil.VarPath("")) {
 			// Attempt to connect to the local server
