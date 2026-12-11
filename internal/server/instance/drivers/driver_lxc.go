@@ -8529,7 +8529,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 	}
 
 	// Parse the metadata
-	content, err := readRegularFileInRoot(d.Path(), "metadata.yaml")
+	content, err := readRegularFileInRoot(d.rescueImagePath(), "metadata.yaml")
 	if err != nil {
 		return fmt.Errorf("Failed to read metadata: %w", err)
 	}

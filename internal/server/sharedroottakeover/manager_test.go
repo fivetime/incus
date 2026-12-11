@@ -171,7 +171,7 @@ func TestCanonicalBindingAcceptsDataPoolImages(t *testing.T) {
 	for _, identity := range []string{
 		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.012.abc"}`,
 		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.x.abc"}`,
-		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.12.abd"}`,
+		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.12.ab1"}`,
 		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data..abc"}`,
 	} {
 		binding.StorageIdentity = identity
