@@ -114,6 +114,75 @@ static bool reacquire_basic_creds(int pidfd, int ns_fd,
 	return true;
 }
 
+#ifndef CGROUP2_SUPER_MAGIC
+#define CGROUP2_SUPER_MAGIC 0x63677270
+#endif
+
+// The FUSE server of an intercepted mount is the instance's process, but it
+// is forked from the daemon and would stay in the daemon's cgroup, outside
+// the instance's memory, CPU and process limits. This opens cgroup.procs of
+// the cgroup the caller is in, which is where the server would be had the
+// caller started it itself. It is opened here, as the daemon: the kernel
+// checks a later write against the opener's credentials, so the server can
+// still join after it has taken on the caller's.
+//
+// Returns -EBADF on a host without a unified cgroup hierarchy, where the
+// server stays where it was. Any other failure is fatal: the mount is
+// refused rather than served from outside the instance's limits.
+static int open_caller_cgroup_procs(pid_t pid)
+{
+	__do_fclose FILE *f = NULL;
+	__do_free char *line = NULL;
+	size_t size = 0;
+	char path[PATH_MAX];
+	struct statfs sfs;
+	int fd, ret;
+
+	if (statfs("/sys/fs/cgroup", &sfs) < 0 || sfs.f_type != CGROUP2_SUPER_MAGIC)
+		return -EBADF;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
+	f = fopen(path, "re");
+	if (!f)
+		die("error: failed to read the caller's cgroup");
+
+	while (getline(&line, &size, f) > 0) {
+		if (strncmp(line, "0::/", 4) != 0)
+			continue;
+
+		line[strcspn(line, "\n")] = '\0';
+
+		// A path outside the daemon's cgroup namespace can't be
+		// resolved under /sys/fs/cgroup.
+		if (strstr(line, "/../") || strncmp(line + 3, "/..", 4) == 0)
+			die_errno(EXDEV, "error: caller's cgroup is outside the daemon's cgroup namespace");
+
+		ret = snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cgroup.procs", line + 3);
+		if (ret < 0 || (size_t)ret >= sizeof(path))
+			die_errno(ENAMETOOLONG, "error: caller's cgroup path is too long");
+
+		fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0)
+			die("error: failed to open the caller's cgroup");
+
+		if (fstatfs(fd, &sfs) < 0 || sfs.f_type != CGROUP2_SUPER_MAGIC)
+			die_errno(EINVAL, "error: caller's cgroup is not on the unified hierarchy");
+
+		return fd;
+	}
+
+	die_errno(ENOENT, "error: caller has no unified cgroup");
+}
+
+// Moves the calling process into the cgroup opened above.
+static bool join_caller_cgroup(int cgroup_procs_fd)
+{
+	if (cgroup_procs_fd < 0)
+		return true;
+
+	return write(cgroup_procs_fd, "0", 1) == 1;
+}
+
 static bool acquire_final_creds(pid_t pid, uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
 {
 	int ret;
@@ -445,7 +514,7 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 {
 	__do_close int root_fd = -EBADF, dev_fd = -EBADF, fuse_fd = -EBADF, fs_fd = -EBADF,
 		       src_fd = -EBADF, host_root_fd = -EBADF, host_cwd_fd = -EBADF,
-		       devnull_fd = -EBADF;
+		       devnull_fd = -EBADF, cgroup_procs_fd = -EBADF;
 	bool guest_source = false;
 	int fd_tree, ret, status;
 	unsigned int attrs = 0;
@@ -593,11 +662,18 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 	if (fd_tree < 0)
 		die("error: failed to create fuseblk mount: fsmount");
 
+	cgroup_procs_fd = open_caller_cgroup_procs(pid);
+
 	pid_helper = fork();
 	if (pid_helper < 0)
 		die("error: failed to fork FUSE helper");
 
 	if (pid_helper == 0) {
+		// The helper is the instance's process: put it under the
+		// instance's limits before it does anything else.
+		if (!join_caller_cgroup(cgroup_procs_fd))
+			die("error: failed to move the FUSE helper into the caller's cgroup");
+
 		// The helper belongs to the instance: it gets the host's
 		// /dev/null for its standard streams, so its output never
 		// reaches the daemon, and nothing but /dev/fuse beyond them.
@@ -1159,7 +1235,8 @@ static void proc_lxcfs_mount(pid_t pid, int pidfd, int ns_fd)
 static void mount_emulate(void)
 {
 	__do_close int fd_mntns = -EBADF, fd_userns = -EBADF, pidfd = -EBADF,
-		       ns_fd = -EBADF, root_fd = -EBADF, cwd_fd = -EBADF;
+		       ns_fd = -EBADF, root_fd = -EBADF, cwd_fd = -EBADF,
+		       cgroup_procs_fd = -EBADF;
 	char *source = NULL, *shift = NULL, *target = NULL, *fstype = NULL;
 	char *helper = NULL, *opts = NULL;
 	bool use_fuse, use_fuseblk;
@@ -1243,6 +1320,9 @@ static void mount_emulate(void)
 					      flags, dev_major, dev_minor);
 
 	if (use_fuse) {
+		// Opened before the namespaces change; see the helper below.
+		cgroup_procs_fd = open_caller_cgroup_procs(pid);
+
 		attach_userns_fd(ns_fd);
 
 		// Attach to pid namespace so that if we spawn a fuse daemon
@@ -1282,6 +1362,13 @@ static void mount_emulate(void)
 			fuse_source = advance_arg(true);
 			fuse_target = advance_arg(true);
 			fuse_opts = advance_arg(true);
+
+			// mount.fuse and the server it starts are the
+			// instance's processes: put them under its limits.
+			if (!join_caller_cgroup(cgroup_procs_fd)) {
+				fprintf(stderr, "mount: failed to move the FUSE helper into the caller's cgroup: %d", errno);
+				_exit(EXIT_FAILURE);
+			}
 
 			// Don't leak the daemon's descriptors or environment into the container's mount.fuse.
 			if (incus_close_range(STDERR_FILENO + 1, UINT_MAX, CLOSE_RANGE_UNSHARE) < 0)
