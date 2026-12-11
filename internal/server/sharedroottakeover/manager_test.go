@@ -161,3 +161,21 @@ func TestOneLocalTransactionPerOriginalImage(t *testing.T) {
 
 	require.Equal(t, 1, succeeded)
 }
+
+func TestCanonicalBindingAcceptsDataPoolImages(t *testing.T) {
+	binding := testBinding()
+	binding.StorageIdentity = `{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.12.abc"}`
+	_, err := canonicalBinding(binding)
+	require.NoError(t, err)
+
+	for _, identity := range []string{
+		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.012.abc"}`,
+		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.x.abc"}`,
+		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data.12.abd"}`,
+		`{"pool_id":9,"id":"abc","block_name_prefix":"rbd_data..abc"}`,
+	} {
+		binding.StorageIdentity = identity
+		_, err = canonicalBinding(binding)
+		require.Error(t, err, identity)
+	}
+}

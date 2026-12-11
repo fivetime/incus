@@ -396,6 +396,41 @@ func TestRBDImageIDsMayBeOddLength(t *testing.T) {
 	}
 }
 
+func TestRBDDataPoolBlockNamePrefix(t *testing.T) {
+	for _, prefix := range []string{"rbd_data.e016c6f832e4b5f", "rbd_data.0.e016c6f832e4b5f", "rbd_data.7.e016c6f832e4b5f", "rbd_data.31.e016c6f832e4b5f"} {
+		identity := cephRBDVolumeIdentity{PoolID: 29, ID: "e016c6f832e4b5f", BlockNamePrefix: prefix}
+
+		err := identity.validate()
+		if err != nil {
+			t.Fatalf("Block name prefix %q was rejected: %v", prefix, err)
+		}
+
+		canonical, err := parseRBDVolumeIdentity(`{"id":"e016c6f832e4b5f","block_name_prefix":"`+prefix+`"}`, 29)
+		if err != nil {
+			t.Fatalf("RBD image information with prefix %q was rejected: %v", prefix, err)
+		}
+
+		parsed, err := parseCanonicalRBDVolumeIdentity(canonical)
+		if err != nil || parsed != identity {
+			t.Fatalf("Prefix %q did not round-trip: %+v, %v", prefix, parsed, err)
+		}
+	}
+
+	for _, prefix := range []string{
+		"", "rbd_data.", "rbd_data..e016c6f832e4b5f", "rbd_data.07.e016c6f832e4b5f", "rbd_data.-7.e016c6f832e4b5f",
+		"rbd_data.+7.e016c6f832e4b5f", "rbd_data.a.e016c6f832e4b5f", "rbd_data.7.7.e016c6f832e4b5f", "rbd_data.7.e016c6f832e4b5",
+		"rbd_data.7.e016c6f832e4b5fa", "rbd_data.99999999999999999999.e016c6f832e4b5f", "rbd_data.7e016c6f832e4b5f",
+		"rbd_data.e016c6f832e4b5f.7", "rbd_id.7.e016c6f832e4b5f", "journal_data.7.e016c6f832e4b5f",
+	} {
+		identity := cephRBDVolumeIdentity{PoolID: 29, ID: "e016c6f832e4b5f", BlockNamePrefix: prefix}
+
+		err := identity.validate()
+		if err == nil {
+			t.Fatalf("Block name prefix %q was accepted", prefix)
+		}
+	}
+}
+
 // TestFakeStoreCanMovePoolUnderTheCaller proves the fake can express the one
 // thing every pool fence in this file exists to catch. Until this test
 // existed, fakeCephIdentityReleaseStore reported a constant pool id that no
