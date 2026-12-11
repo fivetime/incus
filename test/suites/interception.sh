@@ -69,6 +69,21 @@ test_interception() {
 
     incus exec c1 -- mount /dev/sda /mnt
     [ "$(incus exec c1 -- stat --format=%u:%g /mnt)" = "0:0" ]
+    # The helper belongs to the instance: none of the daemon's descriptors
+    # (its database listener is a socket) or environment may reach it.
+    cat > "${TEST_DIR}/fuse-helper.sh" << 'EOF'
+for d in /proc/[0-9]*; do [ "$(cat "${d}/comm" 2>/dev/null)" = "fuse2fs" ] && pid="${d#/proc/}"; done
+[ -n "${pid}" ] || exit 1
+for f in /proc/"${pid}"/fd/*; do readlink "${f}"; done | grep -q "^socket:" && exit 1
+# mount.fuse may start the helper through a shell, which adds its own variables.
+if [ "${1}" = "fuseblk" ]; then
+    tr '\0' '\n' < /proc/"${pid}"/environ | grep -qv "^PATH=" && exit 1
+fi
+tr '\0' '\n' < /proc/"${pid}"/environ | grep -q "^INCUS_" && exit 1
+exit 0
+EOF
+    incus file push "${TEST_DIR}/fuse-helper.sh" c1/root/fuse-helper.sh
+    incus exec c1 -- sh /root/fuse-helper.sh
     incus exec c1 -- umount /mnt
 
     echo "==> Testing EXT4_IOC_RESIZE_FS interception"
@@ -103,6 +118,8 @@ EOF
     # Only where the image's FUSE implementation can serve a fuseblk mount (fd mode, idmapping).
     if incus exec c1 -- mount -o sync /dev/sda /mnt 2>/dev/null; then
         incus exec c1 -- grep -q "^/dev/sda /mnt fuseblk rw,sync,nodev,relatime," /proc/self/mounts
+        # Incus starts this helper itself: nothing of the daemon's may reach it either.
+        incus exec c1 -- sh /root/fuse-helper.sh fuseblk
         # The superblock is the host's, so its remount is done by Incus: flags only, nodev kept.
         incus exec c1 -- mount -o remount,async,noatime /mnt
         incus exec c1 -- grep -q "^/dev/sda /mnt fuseblk rw,nodev,noatime," /proc/self/mounts
@@ -129,6 +146,7 @@ EOF
         echo "==> SKIP: the image's FUSE implementation can't serve a fuseblk mount"
     fi
     incus config unset c1 security.syscalls.intercept.mount.fuseblk
+    rm "${TEST_DIR}/fuse-helper.sh"
 
     echo "==> Testing LXCFS overlay on proc mounts"
     incus config set c1 limits.memory=512MiB security.syscalls.intercept.mount.lxcfs=true
