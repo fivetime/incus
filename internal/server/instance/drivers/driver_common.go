@@ -875,9 +875,15 @@ func (d *common) runHooks(hooks []func() error) error {
 }
 
 // checkSnapshotChange refuses snapshot changes while the instance is being moved.
+// The move itself may change them: a migration target holds the migrate lock
+// of the instance it receives, and a refresh deletes its stale snapshots.
 func (d *common) checkSnapshotChange(instName string) error {
 	op := operationlock.Get(d.project.Name, instName)
 	if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
+		if d.op != nil && op.GetOperation() == d.op {
+			return nil
+		}
+
 		return api.StatusErrorf(http.StatusConflict, "Instance %q is being moved", instName)
 	}
 
