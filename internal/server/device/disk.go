@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -171,6 +172,9 @@ type disk struct {
 
 	// io.bus can contain imprecise information about the actual bus being used.
 	bus string
+
+	// Reverts the dependent volume changes made by Add.
+	dependentRevert func() error
 }
 
 // CanMigrate returns whether the device can be migrated to any other cluster member.
@@ -190,17 +194,76 @@ func (d *disk) CanMigrate() bool {
 		return true
 	}
 
-	return false
+	// Remaining checks only apply to custom volumes on local storage.
+	if d.pool == nil || d.inst == nil {
+		return false
+	}
+
+	storageProjectName, err := project.StorageVolumeProject(d.state.DB.Cluster, d.inst.Project().Name, db.StoragePoolVolumeTypeCustom)
+	if err != nil {
+		return false
+	}
+
+	volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
+
+	var dbVolume *db.StorageVolume
+	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		dbVolume, err = d.getCustomVolume(ctx, tx, storageProjectName, volName)
+		return err
+	})
+	if err != nil {
+		return false
+	}
+
+	// Only dependent volumes and those following the instance are transferred alongside it.
+	if util.IsFalseOrEmpty(d.config["dependent"]) && util.IsFalseOrEmpty(dbVolume.Config["migration.follow_instance"]) {
+		return false
+	}
+
+	// Filesystem volumes can't be live migrated.
+	isStateful := d.inst.Type() == instancetype.VM && util.IsTrue(d.inst.ExpandedConfig()["migration.stateful"])
+	if isStateful && dbVolume.ContentType == db.StoragePoolVolumeContentTypeNameFS {
+		return false
+	}
+
+	return true
+}
+
+// getCustomVolume returns the custom volume from the member hosting the instance, or else from the local member.
+func (d *disk) getCustomVolume(ctx context.Context, tx *db.ClusterTx, storageProjectName string, volName string) (*db.StorageVolume, error) {
+	location := ""
+	if d.inst != nil {
+		location = d.inst.Location()
+	}
+
+	// The instance is hosted on another member, look for the volume there first.
+	if location != "" && location != d.state.ServerName && !d.pool.Driver().Info().Remote {
+		volType := db.StoragePoolVolumeTypeCustom
+		volumes, err := tx.GetStoragePoolVolumes(ctx, d.pool.ID(), false, db.StorageVolumeFilter{Type: &volType, Project: &storageProjectName, Name: &volName})
+		if err != nil {
+			return nil, err
+		}
+
+		for _, vol := range volumes {
+			if vol.Location == location {
+				return vol, nil
+			}
+		}
+	}
+
+	return tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
 }
 
 // sourceIsCephFs returns true if the disks source config setting is a CephFS share.
 func (d *disk) sourceIsCephFs() bool {
-	return strings.HasPrefix(d.config["source"], "cephfs:")
+	// The source of a disk with a pool is always a volume name, whatever it looks like.
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "cephfs:")
 }
 
 // sourceIsCeph returns true if the disks source config setting is a Ceph RBD.
 func (d *disk) sourceIsCeph() bool {
-	return strings.HasPrefix(d.config["source"], "ceph:")
+	// The source of a disk with a pool is always a volume name, whatever it looks like.
+	return d.config["pool"] == "" && strings.HasPrefix(d.config["source"], "ceph:")
 }
 
 // CanHotPlug returns whether the device can be managed whilst the instance is running.
@@ -265,7 +328,7 @@ func (d *disk) isAvailable() bool {
 
 	// GetStoragePoolVolume returns a volume with an empty Location field for remote drivers.
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		_, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+		_, err = d.getCustomVolume(ctx, tx, storageProjectName, volName)
 		return err
 	})
 	if err != nil {
@@ -520,7 +583,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 		//  type: string
 		//  required: for file system disks
 		//  shortdesc: Path inside the instance where the disk will be mounted (only for file system disk devices)
-		"path": validate.IsAny,
+		"path": validateInstancePath,
 
 		// gendoc:generate(entity=devices, group=disk, key=io.cache)
 		// This controls the caching mode used for the disk device.
@@ -650,7 +713,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 		return errors.New(`Root disk entry must have a "pool" property set`)
 	}
 
-	if d.config["pool"] != "" && slices.Contains([]string{diskSourceCloudInit, diskSourceAgent}, d.config["source"]) {
+	if d.config["pool"] != "" && IsSpecialDisk(d.config["source"]) {
 		return fmt.Errorf(`Disk entry with source %q cannot have a "pool" property set`, d.config["source"])
 	}
 
@@ -673,6 +736,19 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 	// Check ceph options are only used when ceph or cephfs type source is specified.
 	if !d.sourceIsCeph() && !d.sourceIsCephFs() && (d.config["ceph.cluster_name"] != "" || d.config["ceph.user_name"] != "") {
 		return fmt.Errorf("Invalid options ceph.cluster_name/ceph.user_name for source %q", d.config["source"])
+	}
+
+	// A VM disk path ends up in a quoted qemu.conf value, which has no escaping.
+	if d.inst != nil && d.inst.Type() == instancetype.VM && strings.ContainsAny(d.config["path"], "\"\r\n") {
+		return errors.New(`Disk "path" may not contain quotes or line breaks`)
+	}
+
+	// An external ceph or cephfs source must name a <pool>/<volume> or <fs>/<path>, so a start can't index past a missing slash.
+	if d.sourceIsCeph() || d.sourceIsCephFs() {
+		_, cephSource, _ := strings.Cut(d.config["source"], ":")
+		if !strings.Contains(cephSource, "/") {
+			return fmt.Errorf("Invalid ceph or cephfs source %q, expected <name>/<path>", d.config["source"])
+		}
 	}
 
 	if (d.config["source"] == diskSourceTmpfs || d.config["source"] == diskSourceTmpfsOverlay) && d.config["path"] == "" {
@@ -746,11 +822,23 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 
 			// GetStoragePoolVolume returns a volume with an empty Location field for remote drivers.
 			err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				dbVolume, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+				dbVolume, err = d.getCustomVolume(ctx, tx, storageProjectName, volName)
 				return err
 			})
 			if err != nil {
 				return fmt.Errorf("Failed loading custom volume: %w", err)
+			}
+
+			// Volumes holding the daemon's own data can't be attached.
+			if storageProjectName == api.ProjectDefaultName {
+				frag, err := storagePools.VolumeUsedByDaemon(d.state, d.pool.Name(), volName)
+				if err != nil {
+					return err
+				}
+
+				if frag != "" {
+					return errors.New("Volumes used by Incus itself cannot be attached")
+				}
 			}
 
 			// Check that block volumes are *only* attached to VM instances.
@@ -759,8 +847,8 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 				return err
 			}
 
-			// Check that the dependent disk is attached to exactly one instance.
-			if util.IsTrue(dbVolume.Config["dependent"]) {
+			// Check that the dependent disk is attached to exactly one instance, including when claimed here.
+			if util.IsTrue(dbVolume.Config["dependent"]) || util.IsTrue(d.config["dependent"]) {
 				count, err := d.getAttachedInstanceCount(storageProjectName, dbVolume)
 				if err != nil {
 					return err
@@ -836,7 +924,7 @@ func (d *disk) validateConfig(instConf instance.ConfigReader, partialValidation 
 				if dbVolume == nil {
 					// GetStoragePoolVolume returns a volume with an empty Location field for remote drivers.
 					err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-						dbVolume, err = tx.GetStoragePoolVolume(ctx, d.pool.ID(), storageProjectName, db.StoragePoolVolumeTypeCustom, volName, true)
+						dbVolume, err = d.getCustomVolume(ctx, tx, storageProjectName, volName)
 						return err
 					})
 					if err != nil {
@@ -1123,10 +1211,12 @@ func (d *disk) Add() error {
 	if d.config["pool"] != "" && d.config["source"] != "" {
 		// During migration, the storage volume may not be present at this moment,
 		// so do not raise an error.
-		_, err := d.updateDependentConfig()
+		cleanup, err := d.updateDependentConfig()
 		if err != nil && !response.IsNotFoundError(err) {
 			return err
 		}
+
+		d.dependentRevert = cleanup
 	}
 
 	return nil
@@ -1201,21 +1291,24 @@ func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 	isReadOnly := util.IsTrue(d.config["readonly"])
 
 	// Apply cgroups only after all the mounts have been processed.
-	runConf.PostHooks = append(runConf.PostHooks, func() error {
-		runConf := deviceConfig.RunConfig{}
+	// Limits cover all disks, so at startup only the root disk (always first) applies them.
+	if internalInstance.IsRootDiskDevice(d.config) || d.inst.IsRunning() {
+		runConf.PostHooks = append(runConf.PostHooks, func() error {
+			runConf := deviceConfig.RunConfig{}
 
-		err := d.generateLimits(&runConf)
-		if err != nil {
-			return err
-		}
+			err := d.generateLimits(&runConf)
+			if err != nil {
+				return err
+			}
 
-		err = d.inst.DeviceEventHandler(&runConf)
-		if err != nil {
-			return err
-		}
+			err = d.inst.DeviceEventHandler(&runConf)
+			if err != nil {
+				return err
+			}
 
-		return nil
-	})
+			return nil
+		})
+	}
 
 	reverter := revert.New()
 	defer reverter.Fail()
@@ -1778,6 +1871,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 
 				mount.Opts = append(mount.Opts, d.detectVMPoolMountOpts()...)
 				mount.BackingPath = append(mount.BackingPath, mountInfo.BackingPath...)
+				mount.Qcow2 = mountInfo.Qcow2
 			}
 
 			if util.IsTrue(d.config["readonly"]) {
@@ -1843,7 +1937,7 @@ func (d *disk) startVM() (*deviceConfig.RunConfig, error) {
 					logPath := filepath.Join(d.inst.LogPath(), fmt.Sprintf("disk.%s.log", d.name))
 					_ = os.Remove(logPath) // Remove old log if needed.
 
-					revertFunc, unixListener, err := DiskVMVirtiofsdStart(d.state.OS.ExecPath, d.inst, sockPath, pidPath, logPath, mount.DevPath, rawIDMaps.Entries, d.config["io.cache"])
+					revertFunc, unixListener, err := DiskVMVirtiofsdStart(d.state.OS.ExecPath, d.inst, sockPath, pidPath, logPath, mount.DevPath, rawIDMaps.Entries, d.restrictedParentSourcePath != "", d.config["io.cache"])
 					if err != nil {
 						var errUnsupported UnsupportedError
 						if d.bus != "virtiofs" && errors.As(err, &errUnsupported) {
@@ -2524,6 +2618,13 @@ func (d *disk) createDevice(srcPath string) (func(), string, bool, error) {
 		return nil, "", false, err
 	}
 
+	// Prevent running a setuid file from the staging mount, which sits under a traversable directory.
+	err = DiskMountSetNoSuid(devPath, isRecursive)
+	if err != nil {
+		_ = DiskMountClear(devPath)
+		return nil, "", false, err
+	}
+
 	reverter.Add(func() { _ = DiskMountClear(devPath) })
 
 	cleanup := reverter.Clone().Fail // Clone before calling revert.Success() so we can return the Fail func.
@@ -2935,6 +3036,14 @@ func (d *disk) postStop() error {
 		// Parse the volume name and path.
 		volName, _ := internalInstance.SplitVolumeSource(d.config["source"])
 
+		// The pool may not have been loaded if validation failed before start.
+		if d.pool == nil {
+			d.pool, err = storagePools.LoadByName(d.state, d.config["pool"])
+			if err != nil {
+				return fmt.Errorf("Failed to get storage pool %q: %w", d.config["pool"], err)
+			}
+		}
+
 		_, err = d.pool.UnmountCustomVolume(storageProjectName, volName, nil)
 		if err != nil && !errors.Is(err, storageDrivers.ErrInUse) {
 			return err
@@ -3016,6 +3125,12 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 		}
 	}
 
+	// Read the mount table once for all disks.
+	mounts, err := diskMounts()
+	if err != nil {
+		return nil, err
+	}
+
 	// Process all the limits
 	blockLimits := map[string][]diskBlockLimit{}
 	for devName, dev := range d.inst.ExpandedDevices() {
@@ -3045,7 +3160,7 @@ func (d *disk) getDiskLimits() (map[string]diskBlockLimit, error) {
 		}
 
 		// Get the backing block devices (major:minor)
-		blocks, err := d.getParentBlocks(source)
+		blocks, err := d.getParentBlocks(source, mounts)
 		if err != nil {
 			if limits.readBps == 0 && limits.readIops == 0 && limits.writeBps == 0 && limits.writeIops == 0 {
 				// If the device doesn't exist, there is no limit to clear so ignore the failure
@@ -3326,7 +3441,38 @@ func diskParseLimits(dev deviceConfig.Device) (*diskBlockLimit, error) {
 	return limits, nil
 }
 
-func (d *disk) getParentBlocks(path string) ([]string, error) {
+// diskMount holds the mountinfo fields used to find backing block devices.
+type diskMount struct {
+	dev    string
+	path   string
+	source string
+}
+
+// diskMounts returns the entries of the mount table.
+func diskMounts() ([]diskMount, error) {
+	file, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+
+	defer logger.WarnOnError(file.Close, "Failed to close file")
+
+	mounts := []diskMount{}
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		rows := strings.Fields(line)
+
+		// Go backward to avoid problems with optional fields
+		mounts = append(mounts, diskMount{dev: rows[2], path: rows[4], source: rows[len(rows)-2]})
+	}
+
+	return mounts, nil
+}
+
+// getParentBlocks returns the backing block devices (major:minor) of a path.
+func (d *disk) getParentBlocks(path string, mounts []diskMount) ([]string, error) {
 	var devices []string
 	var dev []string
 
@@ -3342,31 +3488,18 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 	}
 
 	// Find the source mount of the path
-	file, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return nil, err
-	}
-
-	defer logger.WarnOnError(file.Close, "Failed to close file")
-
-	scanner := bufio.NewScanner(file)
 	match := ""
-	for scanner.Scan() {
-		line := scanner.Text()
-		rows := strings.Fields(line)
-
-		if len(rows[4]) <= len(match) {
+	for _, mount := range mounts {
+		if len(mount.path) <= len(match) {
 			continue
 		}
 
-		if expPath != rows[4] && !strings.HasPrefix(expPath, rows[4]) {
+		if expPath != mount.path && !strings.HasPrefix(expPath, mount.path) {
 			continue
 		}
 
-		match = rows[4]
-
-		// Go backward to avoid problems with optional fields
-		dev = []string{rows[2], rows[len(rows)-2]}
+		match = mount.path
+		dev = []string{mount.dev, mount.source}
 	}
 
 	if dev == nil {
@@ -3415,7 +3548,7 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 			if linux.IsBlockdevPath(fields[0]) {
 				path = fields[0]
 			} else {
-				subDevices, err := d.getParentBlocks(fields[0])
+				subDevices, err := d.getParentBlocks(fields[0], mounts)
 				if err != nil {
 					return nil, err
 				}
@@ -3477,12 +3610,25 @@ func (d *disk) getParentBlocks(path string) ([]string, error) {
 	return devices, nil
 }
 
+// liveMigrationISO returns whether to keep an existing ISO as the instance is the target of a live migration.
+// The running guest relies on its content and the source may still have it open.
+func (d *disk) liveMigrationISO(isoPath string) bool {
+	receiver, ok := d.inst.(liveMigrationReceiver)
+
+	return ok && receiver.IsLiveMigration() && util.PathExists(isoPath)
+}
+
 // generateVMAgent generates an ISO containing the VM agent binary and config.
 // Returns the path to the ISO.
 func (d *disk) generateVMAgentDrive() (string, error) {
 	// Take a lock to avoid concurrent start/migrate filling up the disk.
 	diskISOGenerateMu.Lock()
 	defer diskISOGenerateMu.Unlock()
+
+	isoPath := filepath.Join(d.inst.Path(), "agent.iso")
+	if d.liveMigrationISO(isoPath) {
+		return isoPath, nil
+	}
 
 	scratchDir := filepath.Join(d.inst.DevicesPath(), linux.PathNameEncode(d.name))
 	defer logger.WarnOnError(func() error { return os.RemoveAll(scratchDir) }, "Failed to remove scratch directory")
@@ -3551,7 +3697,6 @@ func (d *disk) generateVMAgentDrive() (string, error) {
 
 	// Finally convert the agent drive dir into an ISO file. The incus-agent label is important
 	// as this is what incus-agent-loader uses to detect the drive.
-	isoPath := filepath.Join(d.inst.Path(), "agent.iso")
 	_, err = subprocess.RunCommand(mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "incus-agent", "-o", isoPath, scratchDir)
 	if err != nil {
 		return "", err
@@ -3566,6 +3711,11 @@ func (d *disk) generateVMConfigDrive() (string, error) {
 	// Take a lock to avoid concurrent start/migrate filling up the disk.
 	diskISOGenerateMu.Lock()
 	defer diskISOGenerateMu.Unlock()
+
+	isoPath := filepath.Join(d.inst.Path(), "config.iso")
+	if d.liveMigrationISO(isoPath) {
+		return isoPath, nil
+	}
 
 	scratchDir := filepath.Join(d.inst.DevicesPath(), linux.PathNameEncode(d.name))
 	defer logger.WarnOnError(func() error { return os.RemoveAll(scratchDir) }, "Failed to remove scratch directory")
@@ -3640,7 +3790,6 @@ local-hostname: %s
 	// as this is what cloud-init uses to detect, mount the drive and run the cloud-init
 	// templates on first boot. The vendor-data template then modifies the system so that the
 	// config drive is mounted and the agent is started on subsequent boots.
-	isoPath := filepath.Join(d.inst.Path(), "config.iso")
 	_, err = subprocess.RunCommand(mkisofsPath, "-joliet", "-rock", "-input-charset", "utf8", "-output-charset", "utf8", "-volid", "cidata", "-o", isoPath, scratchDir)
 	if err != nil {
 		return "", err
@@ -3686,6 +3835,11 @@ func (d *disk) Remove(cleanupDependencies bool) error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("Failed removing %s file: %w", diskSourceCloudInit, err)
 		}
+	}
+
+	// Undo our own Add, this also removes the volume snapshots it created.
+	if d.dependentRevert != nil && cleanupDependencies {
+		return d.dependentRevert()
 	}
 
 	if d.config["pool"] != "" && d.config["source"] != "" && util.IsTrue(d.config["dependent"]) && cleanupDependencies {
@@ -3749,7 +3903,17 @@ func (d *disk) updateDependentAccessMode() (func(), error) {
 		return nil, err
 	}
 
-	return func() { _ = d.pool.Driver().SetVolumeAccessMode(vol, revertMode) }, nil
+	// Exclusive locks are only taken on dependent volumes, so revert with the previous setting.
+	revertConfig := maps.Clone(dbVolume.Config)
+	if revertMode == storageDrivers.VolumeAccessModeExclusive {
+		revertConfig["dependent"] = "true"
+	} else {
+		delete(revertConfig, "dependent")
+	}
+
+	revertVol := d.pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentType(dbVolume.ContentType), project.StorageVolume(storageProjectName, volName), revertConfig)
+
+	return func() { _ = d.pool.Driver().SetVolumeAccessMode(revertVol, revertMode) }, nil
 }
 
 // updateDependentConfig applies changes to dependent configuration settings.
@@ -3770,6 +3934,16 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	if util.IsTrue(d.config["dependent"]) == util.IsTrue(dbVolume.Config["dependent"]) {
+		return func() error { return nil }, nil
+	}
+
+	// Writable shares the config map with dbVolume.
+	oldConfig := maps.Clone(dbVolume.Config)
+
+	reverter := revert.New()
+	defer reverter.Fail()
 
 	if dbVolume.Type == db.StoragePoolVolumeTypeNameCustom {
 		// A volume already flagged dependent was restored with its instance, its snapshots are in sync.
@@ -3802,6 +3976,10 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 				if err != nil {
 					return nil, err
 				}
+
+				reverter.Add(func() {
+					_ = d.pool.DeleteCustomVolumeSnapshot(storageProjectName, fmt.Sprintf("%s/%s", volName, snapName), nil)
+				})
 			}
 		}
 
@@ -3814,25 +3992,19 @@ func (d *disk) updateDependentConfig() (func() error, error) {
 		if err != nil {
 			return nil, err
 		}
-	}
 
-	cleanup := func() error {
-		poolVolumePut := dbVolume.Writable()
-		if util.IsTrue(d.config["dependent"]) {
-			poolVolumePut.Config["dependent"] = ""
-		} else {
-			poolVolumePut.Config["dependent"] = "true"
-		}
-
-		err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), poolVolumePut.Description, poolVolumePut.Config)
+		reverter.Add(func() {
+			_ = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.UpdateStoragePoolVolume(ctx, storageProjectName, volName, db.StoragePoolVolumeTypeCustom, d.pool.ID(), dbVolume.Description, oldConfig)
+			})
 		})
-		if err != nil {
-			return err
-		}
-
-		return nil
 	}
 
-	return cleanup, nil
+	cleanup := reverter.Clone().Fail
+	reverter.Success()
+
+	return func() error {
+		cleanup()
+		return nil
+	}, nil
 }

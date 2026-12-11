@@ -278,6 +278,9 @@ macvlan parent.
 Adds a new `aliases` field to `POST /1.0/images` allowing for aliases to
 be set at image creation/import time.
 
+This field can't be used when uploading an image file, because the request body is the file itself.
+Use the `X-Incus-aliases` header instead.
+
 ## `container_stateless_copy`
 
 This introduces a new `live` attribute in `POST /1.0/containers/<name>`.
@@ -2667,6 +2670,7 @@ This adds support to take screenshots of the current VGA console of a VM.
 ## `image_import_alias`
 
 Adds a new `X-Incus-aliases` HTTP header to set aliases while uploading an image.
+The header only sets alias names. Descriptions were added later by `image_import_alias_description`.
 
 ## `authorization_scriptlet`
 
@@ -3732,6 +3736,69 @@ Adds the `project` field to the network allocations API response, holding the pr
 ## `storage_lvm_snapshot_chunk_size`
 
 Adds the `lvm.snapshots.chunk_size` volume configuration key (and its `volume.lvm.snapshots.chunk_size` pool default) to set the copy-on-write chunk size of snapshots on LVM pools that don't use a thin pool.
+
+## `nic_bridged_vlan_ingress`
+
+This adds a new `vlan.ingress` option to `bridged` NICs, to `physical` NICs and to `physical` networks whose parent is a bridge, used for private VLANs where the return traffic for the untagged VLAN comes in on a separate ingress VLAN.
+
+## `network_dns_domain_none`
+
+Adds support for the `none` value on the `dns.domain` and `dns.search` options of `bridge` and `ovn` networks, which stops the domain or search list from being advertised to the instances.
+
+## `events_target`
+
+Adds the `target` query parameter to `GET /1.0/events` to get the event stream of a specific cluster member.
+
+## `network_ovn_parent_shared`
+
+The `parent` of an OVN network can now be a network of the default project shared into the network's project through `restricted.networks.access`.
+
+## `instance_migration_keep_paused`
+
+Adds a `keep_paused` field to `POST /1.0/instances/{name}` for live migrations to another server.
+When set, the instance is left paused on the source once the target runs it, rather than resumed.
+It can then be deleted, as `incus move` does, or resumed like any paused instance.
+## `nic_routed_acls`
+
+This adds support for network ACLs on `routed` NICs, through the `security.acls`, `security.acls.default.ingress.action`,
+`security.acls.default.egress.action`, `security.acls.default.ingress.logged` and `security.acls.default.egress.logged`
+configuration keys. The ACLs are taken from the instance's effective network project, and applied by `nftables` on the
+host side of the NIC.
+
+## `kernel_boot`
+
+When a `kernel.uki` or a `kernel.img` file is present at the root of the configuration volume of a VM, the instance boots it through the Direct Linux Boot feature of QEMU.
+With `kernel.uki`, the UKI is booted by the UEFI firmware, so it must be signed with a key trusted by the firmware unless `security.secureboot` is disabled.
+With `kernel.img`, UEFI is disabled. An `initrd.img` file next to it is used as the `initrd` and the content of a `kernel.cmdline` file as the kernel command line.
+For both, the new `boot.kernel.cmdline` configuration key overrides the kernel command line.
+## `storage_volume_backup_import`
+
+Adds a `backup` source type to `POST /1.0/storage-pools/{poolName}/volumes/custom`, which has the server download a custom volume backup and import it.
+The backup source is described by `source.backup`, with `type` set to `url` and the HTTP or HTTPS URL to fetch in `url`.
+This is exposed as `incus storage volume import-url`.
+
+This also adds the `restricted.backups.servers` project option, the list of servers a restricted project may import backups from.
+
+## `storage_volume_snapshot_state`
+
+Adds `GET /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/snapshots/{snapshotName}/state`, which returns the state of a storage volume snapshot.
+For block volumes, `usage.total` is the actual size of the snapshot.
+
+## `backup_import_copy`
+
+This adds the `X-Incus-copy` HTTP header to instance backup import.
+When set to `true`, the volatile keys (such as `volatile.uuid` and MAC addresses) are reset and the `copy` template trigger is applied, like an instance copy.
+Without it, importing a backup whose `volatile.uuid` is already used by another instance is rejected.
+
+## `image_import_alias_description`
+
+Adds alias descriptions to the `X-Incus-aliases` header used when uploading an image.
+
+The header value is URL encoded, with one `alias` key per alias and one `description` key per description.
+Descriptions are matched to aliases in order: the first `description` goes with the first `alias`, and so on.
+For example, `alias=web&alias=db&description=Web+server&description=Database` creates `web` with the description `Web server` and `db` with the description `Database`.
+
+Aliases without a matching `description` get an empty description.
 
 ## `instance_storage_handover`
 

@@ -38,6 +38,21 @@ definitions:
         title: ApplicationAction defines a generic struct that can be used when triggering an application-specific action.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
+    BackupSource:
+        properties:
+            type:
+                description: Source type
+                example: url
+                type: string
+                x-go-name: Type
+            url:
+                description: URL of the backup tarball (for url)
+                example: https://storage.googleapis.com/my-bucket/backup.tar.gz?X-Goog-Signature=abcd
+                type: string
+                x-go-name: URL
+        title: BackupSource represents a remote backup to import.
+        type: object
+        x-go-package: github.com/lxc/incus/v7/shared/api
     BackupTarget:
         properties:
             access_key:
@@ -1030,6 +1045,26 @@ definitions:
             value:
                 x-go-name: Value
         title: DebugReportMetric represents a single metric from a systemd-report report.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    DebugStorageTrace:
+        properties:
+            actions:
+                description: I/O categories to trace using blktrace names such as "discard" or "write", defaults to all of them.
+                items:
+                    type: string
+                type: array
+                x-go-name: Actions
+            device:
+                description: Block device to trace, either a device name or a path under /dev.
+                type: string
+                x-go-name: Device
+            duration:
+                description: Seconds to trace for, defaults to 10 if unset, 0 traces until the request is canceled.
+                format: int64
+                type: integer
+                x-go-name: Duration
+        title: DebugStorageTrace defines the arguments for a block device trace request.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
     DevicesMap:
@@ -2414,6 +2449,14 @@ definitions:
                 example: false
                 type: boolean
                 x-go-name: InstanceOnly
+            keep_paused:
+                description: |-
+                    Whether to leave the instance paused on the source once a live migration completes (migration only)
+
+                    API extension: instance_migration_keep_paused
+                example: false
+                type: boolean
+                x-go-name: KeepPaused
             live:
                 description: Whether to perform a live migration (migration only)
                 example: false
@@ -3301,6 +3344,23 @@ definitions:
         title: InstancesPut represents the fields available for a mass update.
         type: object
         x-go-package: github.com/lxc/incus/v7/shared/api
+    License:
+        properties:
+            content:
+                type: string
+                x-go-name: Content
+            name:
+                type: string
+                x-go-name: Name
+            type:
+                $ref: '#/definitions/LicenseType'
+        title: License holds the license information for a single component of the system.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    LicenseType:
+        title: LicenseType defines a custom type for the kind of license entry.
+        type: string
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
     MetadataConfig:
         additionalProperties:
             additionalProperties:
@@ -6860,6 +6920,19 @@ definitions:
                 x-go-name: Public
         type: object
         x-go-package: github.com/lxc/incus/v7/shared/api
+    ServiceAction:
+        properties:
+            action:
+                type: string
+                x-go-name: Action
+            config:
+                additionalProperties:
+                    type: string
+                type: object
+                x-go-name: Config
+        title: ServiceAction defines a generic struct that can be used when triggering a service-specific action.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
     StatusCode:
         format: int64
         title: StatusCode represents a valid operation and container status.
@@ -8017,6 +8090,8 @@ definitions:
     StorageVolumeSource:
         description: StorageVolumeSource represents the creation source for a new storage volume
         properties:
+            backup:
+                $ref: '#/definitions/BackupSource'
             certificate:
                 description: |-
                     Certificate (for migration)
@@ -8095,7 +8170,7 @@ definitions:
                 type: object
                 x-go-name: Websockets
             type:
-                description: Source type (copy or migration)
+                description: Source type (copy, migration or backup)
                 example: copy
                 type: string
                 x-go-name: Type
@@ -8254,9 +8329,6 @@ definitions:
             disable_thermal_protection:
                 type: boolean
                 x-go-name: DisableThermalProtection
-            scaling_governor:
-                type: string
-                x-go-name: ScalingGovernor
         title: SystemKernelConfigCPU holds CPU-specific kernel configuration.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
@@ -8340,6 +8412,9 @@ definitions:
             pci_address:
                 type: string
                 x-go-name: PCIAddress
+            switchdev:
+                type: boolean
+                x-go-name: Switchdev
             vf_count:
                 format: int64
                 type: integer
@@ -8399,14 +8474,14 @@ definitions:
                 format: int64
                 type: integer
                 x-go-name: Disksize
-            incompressed_size:
-                format: int64
-                type: integer
-                x-go-name: UncompressedSize
             total_memory_use:
                 format: int64
                 type: integer
                 x-go-name: TotalMemoryUse
+            uncompressed_size:
+                format: int64
+                type: integer
+                x-go-name: UncompressedSize
         title: SystemKernelStateMemoryZramSwap reports statistics about the configured zram-backed swap device, if present.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
@@ -8494,6 +8569,9 @@ definitions:
             lldp:
                 type: boolean
                 x-go-name: LLDP
+            lldp_receive_only:
+                type: boolean
+                x-go-name: LLDPReceiveOnly
             members:
                 items:
                     type: string
@@ -8610,6 +8688,11 @@ definitions:
                     $ref: '#/definitions/SystemNetworkInterface'
                 type: array
                 x-go-name: Interfaces
+            loopbacks:
+                items:
+                    $ref: '#/definitions/SystemNetworkLoopback'
+                type: array
+                x-go-name: Loopbacks
             proxy:
                 $ref: '#/definitions/SystemNetworkProxy'
             time:
@@ -8653,6 +8736,11 @@ definitions:
         x-go-package: github.com/lxc/incus-os/incus-osd/api
     SystemNetworkEthernet:
         properties:
+            advertise:
+                items:
+                    type: string
+                type: array
+                x-go-name: Advertise
             disable_energy_efficient:
                 type: boolean
                 x-go-name: DisableEnergyEfficient
@@ -8668,6 +8756,9 @@ definitions:
             disable_ipv6_tso:
                 type: boolean
                 x-go-name: DisableIPv6TSO
+            half_duplex:
+                type: boolean
+                x-go-name: HalfDuplex
             rx_buffer_size:
                 type: string
                 x-go-name: RxBufferSize
@@ -8677,6 +8768,10 @@ definitions:
             rx_mini_buffer_size:
                 type: string
                 x-go-name: RxMiniBufferSize
+            speed:
+                format: int64
+                type: integer
+                x-go-name: Speed
             tx_buffer_size:
                 type: string
                 x-go-name: TxBufferSize
@@ -8734,6 +8829,9 @@ definitions:
             lldp:
                 type: boolean
                 x-go-name: LLDP
+            lldp_receive_only:
+                type: boolean
+                x-go-name: LLDPReceiveOnly
             mtu:
                 format: int64
                 type: integer
@@ -8852,9 +8950,17 @@ definitions:
         x-go-package: github.com/lxc/incus-os/incus-osd/api
     SystemNetworkLLDPState:
         properties:
+            capabilities:
+                items:
+                    type: string
+                type: array
+                x-go-name: Capabilities
             chassis_id:
                 type: string
                 x-go-name: ChassisID
+            description:
+                type: string
+                x-go-name: Description
             name:
                 type: string
                 x-go-name: Name
@@ -8864,7 +8970,58 @@ definitions:
             port_id:
                 type: string
                 x-go-name: PortID
+            vlan:
+                format: int64
+                type: integer
+                x-go-name: VLAN
         title: SystemNetworkLLDPState holds information about the LLDP state.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemNetworkLink:
+        properties:
+            name:
+                description: Interface name, or MAC address or device name of an interface or bond member
+                type: string
+                x-go-name: Name
+            state:
+                description: Either "up" or "down"
+                type: string
+                x-go-name: State
+        title: SystemNetworkLink defines a struct with information on which link to set up or down.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemNetworkLoopback:
+        description: |-
+            SystemNetworkLoopback contains information about a loopback interface, a dummy interface whose
+            addresses are local to the system on every interface.
+        properties:
+            addresses:
+                items:
+                    type: string
+                type: array
+                x-go-name: Addresses
+            dns:
+                $ref: '#/definitions/SystemNetworkLoopbackDNS'
+            name:
+                type: string
+                x-go-name: Name
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemNetworkLoopbackDNS:
+        description: |-
+            SystemNetworkLoopbackDNS contains the DNS configuration of a loopback interface. It applies to
+            the whole system, as a loopback interface is always up.
+        properties:
+            nameservers:
+                items:
+                    type: string
+                type: array
+                x-go-name: Nameservers
+            search_domains:
+                items:
+                    type: string
+                type: array
+                x-go-name: SearchDomains
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
     SystemNetworkProxy:
@@ -9121,6 +9278,92 @@ definitions:
         title: SystemNextBootVersion defines a struct that is used to specify what version of IncusOS to boot the next time the system starts.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPower:
+        properties:
+            config:
+                $ref: '#/definitions/SystemPowerConfig'
+            state:
+                $ref: '#/definitions/SystemPowerState'
+        title: SystemPower defines a struct to hold information about the system's power management configuration and its state.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerConfig:
+        properties:
+            cpu:
+                $ref: '#/definitions/SystemPowerConfigCPU'
+            screen:
+                $ref: '#/definitions/SystemPowerConfigScreen'
+        title: SystemPowerConfig holds power management related configuration for the system.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerConfigCPU:
+        properties:
+            energy_performance_preference:
+                type: string
+                x-go-name: EnergyPerformancePreference
+            frequency_boosting:
+                type: string
+                x-go-name: FrequencyBoosting
+            scaling_governor:
+                type: string
+                x-go-name: ScalingGovernor
+        title: SystemPowerConfigCPU holds power management related configuration for CPU.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerConfigScreen:
+        properties:
+            blank_timeout:
+                format: int64
+                type: integer
+                x-go-name: BlankTimeout
+        title: SystemPowerConfigScreen holds power management related configuration for screen.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerState:
+        properties:
+            cpu:
+                $ref: '#/definitions/SystemPowerStateCPU'
+            screen:
+                $ref: '#/definitions/SystemPowerStateScreen'
+        title: SystemPowerState represents state for the system's power management configuration.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerStateCPU:
+        properties:
+            energy_performance_available_preferences:
+                items:
+                    type: string
+                type: array
+                x-go-name: EnergyPerformanceAvailablePreferences
+            energy_performance_preference:
+                type: string
+                x-go-name: EnergyPerformancePreference
+            frequency_boosting:
+                type: string
+                x-go-name: FrequencyBoosting
+            scaling_available_governors:
+                items:
+                    type: string
+                type: array
+                x-go-name: ScalingAvailableGovernors
+            scaling_driver:
+                type: string
+                x-go-name: ScalingDriver
+            scaling_governor:
+                type: string
+                x-go-name: ScalingGovernor
+        title: SystemPowerStateCPU represents state for the system's CPU related power management configuration.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemPowerStateScreen:
+        properties:
+            blank_timeout:
+                format: int64
+                type: integer
+                x-go-name: BlankTimeout
+        title: SystemPowerStateScreen represents state for the system's screen related power management configuration.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
     SystemProvider:
         properties:
             config:
@@ -9203,6 +9446,23 @@ definitions:
         title: SystemSecuritySecureBootCertificate defines a struct that holds information about Secure Boot keys present on the host.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
+    SystemSecuritySecureBootEnrollment:
+        properties:
+            file:
+                type: string
+                x-go-name: File
+            fingerprint:
+                type: string
+                x-go-name: Fingerprint
+            signature_guid:
+                type: string
+                x-go-name: SignatureGUID
+            type:
+                type: string
+                x-go-name: Type
+        title: SystemSecuritySecureBootEnrollment defines a struct that holds a Secure Boot certificate which must be enrolled from the firmware setup.
+        type: object
+        x-go-package: github.com/lxc/incus-os/incus-osd/api
     SystemSecurityState:
         properties:
             drive_recovery_keys:
@@ -9231,6 +9491,8 @@ definitions:
             secure_boot_enabled:
                 type: boolean
                 x-go-name: SecureBootEnabled
+            secure_boot_pending_enrollment:
+                $ref: '#/definitions/SystemSecuritySecureBootEnrollment'
             system_state_is_trusted:
                 type: boolean
                 x-go-name: SystemStateIsTrusted
@@ -9654,6 +9916,9 @@ definitions:
                     $ref: '#/definitions/SystemUpdateMaintenanceWindow'
                 type: array
                 x-go-name: MaintenanceWindows
+            skip_startup_check:
+                type: boolean
+                x-go-name: SkipStartupCheck
         title: SystemUpdateConfig defines a struct to hold configuration details for the update checks.
         type: object
         x-go-package: github.com/lxc/incus-os/incus-osd/api
@@ -11105,6 +11370,11 @@ paths:
                   in: query
                   name: all-projects
                   type: boolean
+                - description: Cluster member
+                  in: query
+                  name: target
+                  type: string
+                  x-example: default
             produces:
                 - application/json
             responses:
@@ -11238,12 +11508,11 @@ paths:
                   in: header
                   name: X-Incus-fingerprint
                   type: string
-                - description: List of aliases to assign
+                - description: Aliases to create, URL encoded as repeated "alias" keys with optional "description" keys in the same order (a single plain alias name is also accepted)
                   in: header
-                  items:
-                    type: string
                   name: X-Incus-aliases
-                  type: array
+                  type: string
+                  x-example: alias=web&alias=db&description=Web+server&description=Database
                 - description: Descriptive properties (URL encoded)
                   in: header
                   name: X-Incus-properties
@@ -11256,12 +11525,11 @@ paths:
                   in: header
                   name: X-Incus-filename
                   type: string
-                - description: List of profiles to use
+                - description: Profiles to apply, URL encoded as repeated "profile" keys (a single plain profile name is also accepted)
                   in: header
-                  items:
-                    type: string
                   name: X-Incus-profiles
-                  type: array
+                  type: string
+                  x-example: profile=default&profile=gpu
             produces:
                 - application/json
             responses:
@@ -19360,7 +19628,7 @@ paths:
                 - operations
     /1.0/operations?recursion=1:
         get:
-            description: Returns a list of operations (structs).
+            description: Returns the operations (structs), grouped by status.
             operationId: operations_get_recursion1
             parameters:
                 - description: Project name
@@ -19381,10 +19649,12 @@ paths:
                         description: Sync response
                         properties:
                             metadata:
-                                description: List of operations
-                                items:
-                                    $ref: '#/definitions/Operation'
-                                type: array
+                                additionalProperties:
+                                    items:
+                                        $ref: '#/definitions/Operation'
+                                    type: array
+                                description: JSON object of operation statuses to operations
+                                type: object
                             status:
                                 description: Status description
                                 example: Success
@@ -21931,7 +22201,7 @@ paths:
                 - application/json
             description: |-
                 Creates a new storage volume.
-                Will return an empty sync response on simple volume creation but an operation on copy or migration.
+                Will return an empty sync response on simple volume creation but an operation on copy, migration or backup import.
             operationId: storage_pool_volumes_post
             parameters:
                 - description: Storage pool name
@@ -22047,7 +22317,7 @@ paths:
                 - application/json
             description: |-
                 Creates a new storage volume (type specific endpoint).
-                Will return an empty sync response on simple volume creation but an operation on copy or migration.
+                Will return an empty sync response on simple volume creation but an operation on copy, migration or backup import.
             operationId: storage_pool_volumes_type_post
             parameters:
                 - description: Storage pool name
@@ -23984,6 +24254,77 @@ paths:
                 "500":
                     $ref: '#/responses/InternalServerError'
             summary: Update the storage volume snapshot
+            tags:
+                - storage
+    /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/snapshots/{snapshotName}/state:
+        get:
+            description: Gets a specific storage volume snapshot state (usage data).
+            operationId: storage_pool_volume_snapshot_type_state_get
+            parameters:
+                - description: Storage pool name
+                  in: path
+                  name: poolName
+                  required: true
+                  type: string
+                - description: Storage volume type
+                  in: path
+                  name: type
+                  required: true
+                  type: string
+                - description: Storage volume name
+                  in: path
+                  name: volumeName
+                  required: true
+                  type: string
+                - description: Snapshot name
+                  in: path
+                  name: snapshotName
+                  required: true
+                  type: string
+                - description: Project name
+                  in: query
+                  name: project
+                  type: string
+                  x-example: default
+                - description: Cluster member name
+                  in: query
+                  name: target
+                  type: string
+                  x-example: server01
+            produces:
+                - application/json
+            responses:
+                "200":
+                    description: Storage pool
+                    schema:
+                        description: Sync response
+                        properties:
+                            metadata:
+                                $ref: '#/definitions/StorageVolumeState'
+                            status:
+                                description: Status description
+                                example: Success
+                                type: string
+                            status_code:
+                                description: Status code
+                                example: 200
+                                type: integer
+                            type:
+                                description: Response type
+                                example: sync
+                                type: string
+                        type: object
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "409":
+                    $ref: '#/responses/Conflict'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Get the storage volume snapshot state
             tags:
                 - storage
     /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/snapshots?recursion=1:

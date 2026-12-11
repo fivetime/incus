@@ -643,8 +643,8 @@ func (d *lvm) createLogicalVolume(vgName, thinPoolName string, vol Volume, makeT
 		}
 
 		logCtx["fs"] = vol.ConfigBlockFilesystem()
-	} else if !d.usesThinpool() {
-		// Make sure we get an empty LV.
+	} else if !d.usesThinpool() && !IsQcow2Block(vol) {
+		// Make sure we get an empty LV, qcow2 only exposes the clusters it wrote itself.
 		err := linux.ClearBlock(volDevPath, 0)
 		if err != nil {
 			return err
@@ -786,7 +786,7 @@ func (d *lvm) releaseExclusive(vol Volume) {
 		return
 	}
 
-	if vol.ContentType() == ContentTypeBlock && vol.ExpandedConfig("block.type") == BlockVolumeTypeQcow2 && !d.exclusiveVolume(vol) {
+	if d.sharedVolume(vol) {
 		volDevPath := d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name)
 		_, _ = lvmTryRunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volDevPath)
 	}
@@ -1295,7 +1295,7 @@ func (d *lvm) activateVolume(vol Volume) (bool, error) {
 
 	if d.clustered {
 		// Block and ISO volumes may be used from several members at once.
-		if (vol.Type() == VolumeTypeVM || vol.ContentType() == ContentTypeBlock || vol.ContentType() == ContentTypeISO) && !d.exclusiveVolume(vol) {
+		if d.sharedVolume(vol) {
 			_, err := subprocess.RunCommand("lvchange", "--activate", "sy", "--ignoreactivationskip", volPath)
 			if err != nil {
 				return false, fmt.Errorf("Failed to activate LVM logical volume %q: %w", volPath, err)
@@ -1325,6 +1325,11 @@ func (d *lvm) exclusiveVolume(vol Volume) bool {
 	}
 
 	return vol.volType == VolumeTypeVM || (vol.IsCustomBlock() && util.IsTrue(vol.config["dependent"]))
+}
+
+// sharedVolume returns whether the volume gets activated in shared mode.
+func (d *lvm) sharedVolume(vol Volume) bool {
+	return (vol.Type() == VolumeTypeVM || vol.ContentType() == ContentTypeBlock || vol.ContentType() == ContentTypeISO) && !d.exclusiveVolume(vol)
 }
 
 // activateVolumeShared activates an LVM logical volume in shared mode if not already active.

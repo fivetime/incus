@@ -280,6 +280,17 @@ test_clustering_membership() {
     INCUS_DIR="${INCUS_TWO_DIR}" incus query /1.0/metrics | grep -Fx 'incus_cluster_member_group{group="default",member="node1"} 1'
     INCUS_DIR="${INCUS_TWO_DIR}" incus query /1.0/metrics | grep -F 'incus_cluster_member{architecture="' | grep -F 'failure_domain="default",member="node1"} 1'
 
+    # Operations that only need the online members keep working.
+    INCUS_DIR="${INCUS_ONE_DIR}" ensure_import_testimage
+    INCUS_DIR="${INCUS_TWO_DIR}" incus image delete testimage
+    INCUS_DIR="${INCUS_ONE_DIR}" incus network zone create "${prefix}.test"
+    INCUS_DIR="${INCUS_ONE_DIR}" incus network zone set "${prefix}.test" dns.nameservers="ns.${prefix}.test"
+    INCUS_DIR="${INCUS_TWO_DIR}" incus network zone get "${prefix}.test" dns.nameservers | grep -xF "ns.${prefix}.test"
+    INCUS_DIR="${INCUS_ONE_DIR}" incus network zone delete "${prefix}.test"
+    INCUS_DIR="${INCUS_ONE_DIR}" incus storage set data rsync.bwlimit=10
+    INCUS_DIR="${INCUS_TWO_DIR}" incus storage get data rsync.bwlimit | grep -xF 10
+    INCUS_DIR="${INCUS_ONE_DIR}" incus storage unset data rsync.bwlimit
+
     # Gracefully remove a node and check trust certificate is removed.
     INCUS_DIR="${INCUS_ONE_DIR}" incus cluster list | grep node4
     INCUS_DIR="${INCUS_ONE_DIR}" incus admin sql global 'SELECT name FROM certificates WHERE type = 2' | grep node4
@@ -438,6 +449,13 @@ test_clustering_containers() {
 
     # Exec a command in the container via node1
     INCUS_DIR="${INCUS_ONE_DIR}" incus exec foo -- ls / | grep -qxF proc
+
+    # Ensure that waiting on node1 an op from node2 gets us response headers before op end.
+    op="$(curl -fsS --unix-socket "${INCUS_ONE_DIR}/unix.socket" -X POST -d '{"command": ["sleep", "5"], "wait-for-websocket": false}' incus/1.0/instances/foo/exec | jq -er .operation)"
+    headers="$(curl -fsS --max-time 15 -o "${TEST_DIR}/wait.json" -w '%{time_starttransfer}' --unix-socket "${INCUS_ONE_DIR}/unix.socket" "incus${op}/wait")"
+    [ "$(jq -r .metadata.metadata.return "${TEST_DIR}/wait.json")" = "0" ]
+    [ "${headers%%.*}" -lt 3 ]
+    rm "${TEST_DIR}/wait.json"
 
     # Pull, push and delete files from the container via node1
     ! INCUS_DIR="${INCUS_ONE_DIR}" incus file pull foo/non-existing-file "${TEST_DIR}/non-existing-file" || false
@@ -2906,12 +2924,12 @@ test_clustering_image_refresh() {
 
     if [ "${poolDriver}" != "dir" ]; then
         incus admin sql global 'select name from storage_volumes'
-        # Check image storage volume records actually removed from relevant members and replaced with new fingerprint.
+        # The old image volumes stay while project foo still uses the image.
         if [ "${poolDriver}" = "ceph" ] || [ "${poolDriver}" = "linstor" ]; then
-            incus admin sql global 'select name from storage_volumes' | grep -Fc "${old_fingerprint}" | grep -Fx 0
+            incus admin sql global 'select name from storage_volumes' | grep -Fc "${old_fingerprint}" | grep -Fx 1
             incus admin sql global 'select name from storage_volumes' | grep -Fc "${new_fingerprint}" | grep -Fx 1
         else
-            incus admin sql global 'select name from storage_volumes' | grep -Fc "${old_fingerprint}" | grep -Fx 1
+            incus admin sql global 'select name from storage_volumes' | grep -Fc "${old_fingerprint}" | grep -Fx 3
             incus admin sql global 'select name from storage_volumes' | grep -Fc "${new_fingerprint}" | grep -Fx 2
         fi
     fi
@@ -3843,6 +3861,11 @@ test_clustering_events() {
     INCUS_DIR="${INCUS_THREE_DIR}" stdbuf -oL incus monitor --type=lifecycle > "${TEST_DIR}/node3.log" &
     monitorNode3PID=$!
 
+    # Monitor a specific member through another one.
+    ! INCUS_DIR="${INCUS_ONE_DIR}" incus monitor --target node9 || false
+    INCUS_DIR="${INCUS_ONE_DIR}" stdbuf -oL incus monitor --target node2 --type=lifecycle > "${TEST_DIR}/target.log" &
+    monitorTargetPID=$!
+
     # Restart instance generating restart lifecycle event.
     INCUS_DIR="${INCUS_ONE_DIR}" incus restart -f c1
     INCUS_DIR="${INCUS_THREE_DIR}" incus restart -f c2
@@ -3853,6 +3876,11 @@ test_clustering_events() {
         cat "${TEST_DIR}/node${i}.log"
         grep -Fc "instance-restarted" "${TEST_DIR}/node${i}.log" | grep -Fx 2
     done
+
+    # Check the targeted stream got the events too.
+    grep -Fc "instance-restarted" "${TEST_DIR}/target.log" | grep -Fx 2
+    grep -Fc "location: node2" "${TEST_DIR}/target.log" | grep -Fx 1
+    kill -9 ${monitorTargetPID} || true
 
     # Switch into event-hub mode.
     INCUS_DIR="${INCUS_ONE_DIR}" incus cluster role add node1 event-hub

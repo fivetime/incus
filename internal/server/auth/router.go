@@ -8,9 +8,12 @@ import (
 	"sync/atomic"
 
 	"github.com/lxc/incus/v7/internal/server/certificate"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
 	"github.com/lxc/incus/v7/internal/server/request"
+	internalUtil "github.com/lxc/incus/v7/internal/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // clientClass identifies the authentication class of a request.
@@ -61,6 +64,9 @@ type routerState struct {
 
 	// routes maps each client class to the authorizer.
 	routes map[clientClass]Authorizer
+
+	// trustCACertificates reflects core.trust_ca_certificates.
+	trustCACertificates bool
 }
 
 // Router is an Authorizer that dispatches each request to other authorizers.
@@ -75,7 +81,7 @@ type Router struct {
 var baseDrivers = []string{DriverAllow, DriverDeny, DriverTLS}
 
 // NewRouter returns a Router with the base drivers loaded.
-func NewRouter(ctx context.Context, l logger.Logger, certificateCache *certificate.Cache) (*Router, error) {
+func NewRouter(ctx context.Context, l logger.Logger, certificateCache *certificate.Cache, options ...func(opts *Opts)) (*Router, error) {
 	rt := &Router{certificates: certificateCache}
 
 	err := rt.init("router", l)
@@ -87,7 +93,7 @@ func NewRouter(ctx context.Context, l logger.Logger, certificateCache *certifica
 	// reconfigurations and never stopped.
 	drivers := make(map[string]Authorizer, len(baseDrivers))
 	for _, name := range baseDrivers {
-		driver, err := LoadAuthorizer(ctx, name, l, certificateCache)
+		driver, err := LoadAuthorizer(ctx, name, l, certificateCache, options...)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +102,7 @@ func NewRouter(ctx context.Context, l logger.Logger, certificateCache *certifica
 	}
 
 	// Install the built-in default routing over the base drivers.
-	err = rt.store(nil, drivers)
+	err = rt.store(nil, drivers, false)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +111,7 @@ func NewRouter(ctx context.Context, l logger.Logger, certificateCache *certifica
 }
 
 // Configure installs the routing table (from the explicit authorization.client.* configuration).
-func (rt *Router) Configure(routes map[string]string, optional map[string]Authorizer) error {
+func (rt *Router) Configure(routes map[string]string, optional map[string]Authorizer, trustCACertificates bool) error {
 	previous := rt.state.Load().drivers
 
 	// Keep the base drivers loaded at construction and swap in the new optional
@@ -117,7 +123,7 @@ func (rt *Router) Configure(routes map[string]string, optional map[string]Author
 
 	maps.Copy(drivers, optional)
 
-	return rt.store(routes, drivers)
+	return rt.store(routes, drivers, trustCACertificates)
 }
 
 // LoadedDriver returns the loaded driver registered under name.
@@ -126,7 +132,7 @@ func (rt *Router) LoadedDriver(name string) Authorizer {
 }
 
 // store resolves the routing table from the explicit authorization.client.* configuration.
-func (rt *Router) store(routes map[string]string, drivers map[string]Authorizer) error {
+func (rt *Router) store(routes map[string]string, drivers map[string]Authorizer, trustCACertificates bool) error {
 	base := defaultRoutes()
 	defaultTarget := routes[string(clientClassDefault)]
 
@@ -151,7 +157,7 @@ func (rt *Router) store(routes map[string]string, drivers map[string]Authorizer)
 		resolved[class] = driver
 	}
 
-	rt.state.Store(&routerState{drivers: drivers, routes: resolved})
+	rt.state.Store(&routerState{drivers: drivers, routes: resolved, trustCACertificates: trustCACertificates})
 
 	return nil
 }
@@ -183,19 +189,35 @@ func (rt *Router) isRestrictedTLS(fingerprint string) bool {
 		return false
 	}
 
-	_, projects := rt.certificates.GetCertificatesAndProjects()
-	projectNames, ok := projects[fingerprint]
+	cert := rt.certificates.GetAPICertificate(fingerprint)
+	if cert != nil {
+		// Metrics certificates only ever get metrics access, so route them to the TLS driver.
+		if cert.Type == api.CertificateTypeMetrics {
+			return true
+		}
 
-	return ok && projectNames != nil
-}
+		return cert.Restricted
+	}
 
-// isRootUnixRequest reports whether the request was made by the root user over the local unix socket.
-func isRootUnixRequest(r *http.Request, details *requestDetails) bool {
-	if details.Protocol != "unix" {
+	// A CA-trusted certificate can be valid without a trust store entry; its validation and
+	// potential revocation are handled in CheckTrustState.
+	if rt.state.Load().trustCACertificates && util.PathExists(internalUtil.VarPath("server.ca")) {
 		return false
 	}
 
-	val := r.Context().Value(request.CtxUnixIsRoot)
+	return true
+}
+
+// isRootUnixRequest reports whether the request was made by the root user over the unix socket of a cluster member.
+func isRootUnixRequest(r *http.Request, details *requestDetails) bool {
+	key := request.CtxUnixIsRoot
+	if details.Protocol == "cluster" && details.forwardedProtocol == "unix" {
+		key = request.CtxForwardedUnixIsRoot
+	} else if details.Protocol != "unix" {
+		return false
+	}
+
+	val := r.Context().Value(key)
 	if val == nil {
 		return false
 	}
@@ -221,9 +243,23 @@ func (rt *Router) authorizerForRequest(r *http.Request) Authorizer {
 		return st.drivers[DriverDeny]
 	}
 
-	// The root user is always granted full access over the local unix socket.
+	// The root user is always granted full access over the unix socket.
 	if isRootUnixRequest(r, details) {
 		return st.drivers[DriverAllow]
+	}
+
+	// Requests from other cluster members aren't those of a client.
+	if details.isClusterInternal() {
+		return st.drivers[DriverAllow]
+	}
+
+	// Untrusted clients don't get more access through another cluster member, except for that member's own queries.
+	if details.isForwardedUntrusted() {
+		if clusterRequest.UserAgentClientType(r.Header.Get("User-Agent")) == clusterRequest.ClientTypeNotifier {
+			return st.drivers[DriverAllow]
+		}
+
+		return st.drivers[DriverDeny]
 	}
 
 	class := rt.classify(details)

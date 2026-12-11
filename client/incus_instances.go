@@ -527,7 +527,7 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 		return nil, err
 	}
 
-	if args.PoolName == "" && args.Name == "" && args.Config == nil && args.Devices == nil {
+	if args.PoolName == "" && args.Name == "" && args.Config == nil && args.Devices == nil && !args.Copy {
 		// Send the request
 		op, _, err := r.queryOperation("POST", path, args.BackupFile, "")
 		if err != nil {
@@ -547,6 +547,10 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 
 	if (args.Config != nil || args.Devices != nil) && !r.HasExtension("backup_override_config") {
 		return nil, errors.New(`The server is missing the required "backup_override_config" API extension`)
+	}
+
+	if args.Copy && !r.HasExtension("backup_import_copy") {
+		return nil, errors.New(`The server is missing the required "backup_import_copy" API extension`)
 	}
 
 	// Prepare the HTTP request
@@ -580,6 +584,10 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 		req.Header.Set("X-Incus-devices", devicesOverride)
 	}
 
+	if args.Copy {
+		req.Header.Set("X-Incus-copy", "true")
+	}
+
 	// Send the request
 	resp, err := r.DoHTTP(req)
 	if err != nil {
@@ -589,7 +597,7 @@ func (r *ProtocolIncus) CreateInstanceFromBackup(args InstanceBackupArgs) (Opera
 	defer logger.WarnOnError(resp.Body.Close, "Failed to close response body")
 
 	// Handle errors
-	response, _, err := incusParseResponse(resp)
+	response, _, err := r.parseResponse(resp)
 	if err != nil {
 		return nil, err
 	}
@@ -714,6 +722,10 @@ func (r *ProtocolIncus) tryCreateInstance(req api.InstancesPost, urls []string, 
 		select {
 		case err = <-chConnect:
 		case err = <-chWait:
+			// The source being done doesn't tell us how the target fared.
+			if err == nil {
+				err = <-chConnect
+			}
 		}
 
 		rop.err = err
@@ -885,6 +897,11 @@ func (r *ProtocolIncus) CopyInstance(source InstanceServer, instance api.Instanc
 	// migration source to allow overriding the per-device pools.
 	if source.HasExtension("dependent") {
 		sourceReq.Devices = req.Devices
+	}
+
+	// Leave the source paused once the live migration completes.
+	if args != nil && args.KeepPaused && source.HasExtension("instance_migration_keep_paused") {
+		sourceReq.KeepPaused = true
 	}
 
 	// Push mode migration
@@ -1121,6 +1138,10 @@ func (r *ProtocolIncus) tryMigrateInstance(source InstanceServer, name string, r
 		select {
 		case err = <-chConnect:
 		case err = <-chWait:
+			// The source being done doesn't tell us how the target fared.
+			if err == nil {
+				err = <-chConnect
+			}
 		}
 
 		rop.err = err
@@ -1330,6 +1351,9 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 	if conns[api.SecretNameControl] != nil {
 		conn := conns[api.SecretNameControl]
 
+		// The server only sends pings on this connection.
+		conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 		go func() {
 			_, _, _ = conn.ReadMessage() // Consume pings from server.
 		}()
@@ -1366,6 +1390,9 @@ func (r *ProtocolIncus) ExecInstance(instanceName string, exec api.InstanceExecP
 		// Handle stdin
 		if conns["0"] != nil {
 			conn := conns["0"]
+
+			// The server only sends pings on this connection.
+			conn.SetReadLimit(ws.ControlMessageMaxSize)
 
 			go func() {
 				_, _, _ = conn.ReadMessage() // Consume pings from server.
@@ -1559,7 +1586,7 @@ func (r *ProtocolIncus) GetInstanceFile(instanceName string, filePath string) (i
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1680,7 +1707,7 @@ func (r *ProtocolIncus) CreateInstanceFile(instanceName string, filePath string,
 	}
 
 	// Check the return value for a cleaner error
-	_, _, err = incusParseResponse(resp)
+	_, _, err = r.parseResponse(resp)
 	if err != nil {
 		return err
 	}
@@ -1795,7 +1822,7 @@ func (r *ProtocolIncus) rawConn(method string, apiURL *url.URL, protocol string,
 	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2429,7 +2456,7 @@ func (r *ProtocolIncus) GetInstanceLogfile(name string, filename string) (io.Rea
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2489,7 +2516,7 @@ func (r *ProtocolIncus) getInstanceExecOutputLogFile(name string, filename strin
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2614,7 +2641,7 @@ func (r *ProtocolIncus) GetInstanceTemplateFile(instanceName string, templateNam
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -2661,7 +2688,7 @@ func (r *ProtocolIncus) CreateInstanceTemplateFile(instanceName string, template
 	resp, err := r.DoHTTP(req)
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return err
 		}
@@ -2909,7 +2936,7 @@ func (r *ProtocolIncus) GetInstanceConsoleLog(instanceName string, _ *InstanceCo
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -3101,7 +3128,7 @@ func (r *ProtocolIncus) GetInstanceBackupFile(instanceName string, name string, 
 	defer close(doneCh)
 
 	if response.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(response)
+		_, _, err := r.parseResponse(response)
 		if err != nil {
 			return nil, err
 		}
@@ -3178,7 +3205,7 @@ func (r *ProtocolIncus) CreateInstanceBackupStream(instanceName string, backup a
 	defer close(doneCh)
 
 	if response.StatusCode != http.StatusOK {
-		_, _, err = incusParseResponse(response)
+		_, _, err = r.parseResponse(response)
 		if err != nil {
 			return err
 		}
@@ -3316,7 +3343,7 @@ func (r *ProtocolIncus) GetInstanceDebugMemory(name string, format string) (io.R
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -3394,7 +3421,7 @@ func (r *ProtocolIncus) getInstanceNVRAM(name string, guid string, varName strin
 
 	// Check the return value for a cleaner error
 	if resp.StatusCode != http.StatusOK {
-		_, _, err := incusParseResponse(resp)
+		_, _, err := r.parseResponse(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -3566,7 +3593,7 @@ func (r *ProtocolIncus) UpdateRawInstanceNVRAMGUIDVar(name string, guid string, 
 	}
 
 	// Handle errors
-	_, _, err = incusParseResponse(resp)
+	_, _, err = r.parseResponse(resp)
 	if err != nil {
 		return err
 	}

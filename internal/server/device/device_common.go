@@ -3,6 +3,8 @@ package device
 import (
 	"fmt"
 	"net"
+	"os"
+	"strings"
 
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/instance"
@@ -141,12 +143,15 @@ func (d *deviceCommon) generateAndPersistHostName(saveData map[string]string, pr
 		}
 	}
 
+	// Only an interface this device recorded earlier may be removed.
+	stale := d.volatileGet()["host_name"] == saveData["host_name"]
+
 	err := d.volatileSet(map[string]string{"host_name": saveData["host_name"]})
 	if err != nil {
 		return err
 	}
 
-	if network.InterfaceExists(saveData["host_name"]) {
+	if stale && network.InterfaceExists(saveData["host_name"]) {
 		err = network.InterfaceRemove(saveData["host_name"])
 		if err != nil {
 			return fmt.Errorf("Failed to remove stale interface %q: %w", saveData["host_name"], err)
@@ -154,6 +159,38 @@ func (d *deviceCommon) generateAndPersistHostName(saveData map[string]string, pr
 	}
 
 	return nil
+}
+
+// staleHostInterface returns the recorded host interface if an unclean stop left it behind.
+func (d *deviceCommon) staleHostInterface() string {
+	hostName := d.volatileGet()["host_name"]
+	if hostName == "" || !network.InterfaceExists(hostName) {
+		return ""
+	}
+
+	// An interface with a carrier is still in use, the name may come from another instance's backup.
+	carrier, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/carrier", hostName))
+	if err == nil && strings.TrimSpace(string(carrier)) == "1" {
+		return ""
+	}
+
+	return hostName
+}
+
+// removeStaleHostInterface removes the recorded host interface if an unclean stop left it behind.
+func (d *deviceCommon) removeStaleHostInterface() {
+	hostName := d.staleHostInterface()
+	if hostName == "" {
+		return
+	}
+
+	err := network.InterfaceRemove(hostName)
+	if err != nil {
+		d.logger.Warn("Failed removing left over host interface", logger.Ctx{"interface": hostName, "err": err})
+		return
+	}
+
+	_ = d.volatileSet(map[string]string{"host_name": ""})
 }
 
 // setNICLink sets the link status (connected/disconnected) for the given NIC.

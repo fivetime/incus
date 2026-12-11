@@ -888,6 +888,14 @@ The path is required for file system disks (`/` identifies the root disk). It ca
 
 ```
 
+```{config:option} vlan.ingress devices-nic_bridged
+:managed: "no"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)"
+:type: "integer"
+Used for private VLANs where the instance sends on the secondary VLAN (`vlan`) and gets its return traffic on the ingress VLAN.
+Only supported on native Linux bridges.
+```
+
 ```{config:option} vlan.tagged devices-nic_bridged
 :managed: "no"
 :shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
@@ -1603,6 +1611,15 @@ The path is required for file system disks (`/` identifies the root disk). It ca
 
 ```
 
+```{config:option} vlan.ingress devices-nic_physical
+:condition: "container"
+:managed: "no"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan` and `security.mac_filtering`)"
+:type: "integer"
+Used for private VLANs where the instance sends on the untagged VLAN (`vlan`) and gets its return traffic on the ingress VLAN.
+Only supported when the parent is a native Linux bridge.
+```
+
 ```{config:option} vlan.tagged devices-nic_physical
 :condition: "container"
 :managed: "no"
@@ -1853,6 +1870,40 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 ```{config:option} queue.tx.length devices-nic_routed
 :shortdesc: "The transmit queue length for the NIC"
 :type: "integer"
+
+```
+
+```{config:option} security.acls devices-nic_routed
+:shortdesc: "Comma-separated list of network ACLs to apply"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.egress.action devices-nic_routed
+:default: "reject"
+:shortdesc: "Action to use for egress traffic that doesn't match any ACL rule"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.egress.logged devices-nic_routed
+:default: "false"
+:shortdesc: "Whether to log egress traffic that doesn't match any ACL rule"
+:type: "bool"
+
+```
+
+```{config:option} security.acls.default.ingress.action devices-nic_routed
+:default: "reject"
+:shortdesc: "Action to use for ingress traffic that doesn't match any ACL rule (`reject` drops ingress traffic)"
+:type: "string"
+
+```
+
+```{config:option} security.acls.default.ingress.logged devices-nic_routed
+:default: "false"
+:shortdesc: "Whether to log ingress traffic that doesn't match any ACL rule"
+:type: "bool"
 
 ```
 
@@ -2389,6 +2440,14 @@ Valid values are: `stop`, `force-stop` or `stateful-stop`
 Number of seconds to wait for the instance to shut down before it is force-stopped.
 ```
 
+```{config:option} boot.kernel.cmdline instance-boot
+:condition: "virtual machine"
+:liveupdate: "no"
+:shortdesc: "Command-line arguments to pass to the kernel"
+:type: "string"
+This overrides the command line passed to a kernel booted directly from the configuration volume.
+```
+
 ```{config:option} boot.pxe instance-boot
 :condition: "virtual machine"
 :defaultdesc: "no"
@@ -2604,6 +2663,7 @@ User keys can be used in search.
 :shortdesc: "What driver capabilities the instance needs"
 :type: "string"
 The specified driver capabilities are used to set `libnvidia-container NVIDIA_DRIVER_CAPABILITIES`.
+This is a comma-separated list of `compute`, `compat32`, `display`, `graphics`, `ngx`, `utility` and `video`, or `all`.
 ```
 
 ```{config:option} nvidia.require.cuda instance-nvidia
@@ -3577,6 +3637,12 @@ The original MAC that was used when moving a physical device into an instance.
 Comma-separated list of the last used IP addresses of the network device.
 ```
 
+```{config:option} volatile.<name>.last_state.kind instance-volatile
+:shortdesc: "Network device original kind"
+:type: "string"
+The kind of physical device that was moved into an instance.
+```
+
 ```{config:option} volatile.<name>.last_state.migratable instance-volatile
 :shortdesc: "NIC original migratable capability"
 :type: "string"
@@ -4195,7 +4261,7 @@ User keys can be used in search.
 :default: "`incus`"
 :shortdesc: "Domain to advertise to DHCP clients and use for DNS resolution"
 :type: "string"
-
+Set to `none` to not advertise a domain and resolve instance names without one.
 ```
 
 ```{config:option} dns.include_hosts network_bridge-common
@@ -4227,7 +4293,7 @@ User keys can be used in search.
 :default: "-"
 :shortdesc: "Full comma-separated domain search list, defaulting to `dns.domain` value"
 :type: "string"
-
+Set to `none` to not advertise a search list.
 ```
 
 ```{config:option} dns.zone.forward network_bridge-common
@@ -4781,7 +4847,7 @@ User keys can be used in search.
 :default: "`incus`"
 :shortdesc: "Domain to advertise to DHCP clients and use for DNS resolution"
 :type: "string"
-
+Set to `none` to not advertise a domain and register instance names without one.
 ```
 
 ```{config:option} dns.mode network_ovn-common
@@ -4802,7 +4868,7 @@ User keys can be used in search.
 ```{config:option} dns.search network_ovn-common
 :shortdesc: "Full comma-separated domain search list, defaulting to `dns.domain` value"
 :type: "string"
-
+Set to `none` to not advertise a search list.
 ```
 
 ```{config:option} dns.zone.forward network_ovn-common
@@ -4957,7 +5023,7 @@ User keys can be used in search.
 ```{config:option} parent network_ovn-common
 :shortdesc: "Parent OVN network whose logical router and uplink to share"
 :type: "string"
-
+The parent can be an OVN network of the same project or one shared from the default project through `restricted.networks.access`.
 ```
 
 ```{config:option} security.acls network_ovn-common
@@ -5140,6 +5206,13 @@ User keys can be used in search.
 :shortdesc: "The VLAN ID to attach to"
 :type: "integer"
 
+```
+
+```{config:option} vlan.ingress network_physical-common
+:condition: "Parent must be an existing bridge"
+:shortdesc: "The ingress VLAN ID to also receive non-tagged traffic from (requires `vlan`)"
+:type: "integer"
+Used for private VLANs where instances send on the untagged VLAN (`vlan`) and get their return traffic on the ingress VLAN.
 ```
 
 ```{config:option} vlan.tagged network_physical-common
@@ -5371,7 +5444,7 @@ This feature requires the server to be configured for OVN.
 :initialvaluedesc: "`true`"
 :shortdesc: "Whether to use a separate set of storage buckets for the project"
 :type: "bool"
-
+When disabled, the project shares the buckets of the `default` project.
 ```
 
 ```{config:option} features.storage.volumes project-features
@@ -5379,7 +5452,7 @@ This feature requires the server to be configured for OVN.
 :initialvaluedesc: "`true`"
 :shortdesc: "Whether to use a separate set of storage volumes for the project"
 :type: "bool"
-
+When disabled, the project shares the storage volumes of the `default` project.
 ```
 
 <!-- config group project-features end -->
@@ -5455,6 +5528,13 @@ To temporarily remove the restrictions, you can disable this option instead of c
 :shortdesc: "Whether to prevent creating instance or volume backups"
 :type: "string"
 Possible values are `allow` or `block`.
+```
+
+```{config:option} restricted.backups.servers project-restricted
+:shortdesc: "Servers that backups can be imported from"
+:type: "string"
+Specify a comma-delimited list of servers (`host` or `host:port`, as they appear in the URL) from which backups can be imported.
+If this option is not set, a restricted project can't import backups from a URL.
 ```
 
 ```{config:option} restricted.cluster.groups project-restricted
@@ -5550,6 +5630,8 @@ Possible values are `allow`, `block`, or `managed`.
 - When set to `block`, this option prevents using all network devices.
 - When set to `managed`, this option allows using network devices only if `network=` is set.
 - When set to `allow`, there is no restriction on which network devices can be used.
+
+Unless set to `allow`, the `host_name` option of network devices can't be set.
 ```
 
 ```{config:option} restricted.devices.pci project-restricted
@@ -5621,7 +5703,8 @@ If this option is not set, all networks are accessible.
 
 In restricted projects with {config:option}`project-features:features.networks` enabled,
 the listed networks from the default project are shared into the project and their names
-can't be used for the project's own networks.
+can't be used for the project's own networks. A shared OVN network can be the `parent` of
+the project's own OVN networks.
 
 Note that this setting depends on the {config:option}`project-restricted:restricted.devices.nic` setting.
 ```
@@ -5638,6 +5721,7 @@ Specify a comma-delimited list of network integrations that can be used by netwo
 :type: "string"
 Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.
 Use the form `<uplink>:<subnet>`.
+Host-side routes on bridged NICs must fall within the subnets listed for their network.
 ```
 
 ```{config:option} restricted.networks.uplinks project-restricted

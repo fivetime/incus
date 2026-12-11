@@ -399,7 +399,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 		d.Logger().Debug("Unpacking optimized volume", logger.Ctx{"source": srcFile, "target": target})
 
 		targetPath := fmt.Sprintf("%s/storage-pools/%s", internalUtil.VarPath(""), target)
-		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath)
+		tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), r, unpacker, targetPath, -1)
 		if err != nil {
 			return err
 		}
@@ -417,13 +417,20 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 			}
 
 			if hdr.Name == srcFile {
+				stream := &tarStreamReader{tr: tr, name: srcFile}
+
 				// Extract the backup.
 				if v.ContentType() == ContentTypeBlock || d.isBlockBacked(v) {
-					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-F", target)
+					err = subprocess.RunCommandWithFds(context.TODO(), stream, nil, "zfs", "receive", "-F", "-u", target)
 				} else {
-					err = subprocess.RunCommandWithFds(context.TODO(), tr, nil, "zfs", "receive", "-x", "mountpoint", "-F", target)
+					err = subprocess.RunCommandWithFds(context.TODO(), stream, nil, "zfs", "receive", "-x", "mountpoint", "-F", "-u", target)
 				}
 
+				if err != nil {
+					return err
+				}
+
+				err = d.checkReceivedDataset(v)
 				if err != nil {
 					return err
 				}
@@ -529,7 +536,7 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 		}
 
 		// Re-apply the base mount options.
-		if v.contentType == ContentTypeFS {
+		if v.contentType == ContentTypeFS && !d.isBlockBacked(v) {
 			if zfsDelegate {
 				// Unset the zoned property so the mountpoint property can be updated.
 				err := d.setDatasetProperties(d.dataset(v, false), "zoned=off")
@@ -547,6 +554,32 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 			err = d.setBlocksizeFromConfig(v)
 			if err != nil {
 				return nil, nil, err
+			}
+		}
+
+		// The received filesystem keeps the source's UUID, which btrfs and xfs refuse to mount twice.
+		if v.contentType == ContentTypeFS && d.isBlockBacked(v) && renegerateFilesystemUUIDNeeded(v.ConfigBlockFilesystem()) {
+			activated, err := d.activateVolume(v)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			volPath, err := d.GetVolumeDiskPath(v)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			d.logger.Debug("Regenerating filesystem UUID", logger.Ctx{"dev": volPath, "fs": v.ConfigBlockFilesystem()})
+			err = regenerateFilesystemUUID(v.ConfigBlockFilesystem(), volPath)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if activated {
+				_, err = d.deactivateVolume(v)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 
@@ -575,9 +608,9 @@ func (d *zfs) CreateVolumeFromBackup(vol Volume, srcBackup backup.Info, srcData 
 func (d *zfs) receiveFromZfsSender(vol Volume, sender *exec.Cmd) error {
 	var receiver *exec.Cmd
 	if vol.ContentType() == ContentTypeBlock || d.isBlockBacked(vol) {
-		receiver = exec.Command("zfs", "receive", d.dataset(vol, false))
+		receiver = exec.Command("zfs", "receive", "-u", d.dataset(vol, false))
 	} else {
-		receiver = exec.Command("zfs", "receive", "-x", "mountpoint", d.dataset(vol, false))
+		receiver = exec.Command("zfs", "receive", "-x", "mountpoint", "-u", d.dataset(vol, false))
 	}
 
 	// Configure the pipes.
@@ -633,7 +666,7 @@ func (d *zfs) receiveFromZfsSender(vol Volume, sender *exec.Cmd) error {
 		return err
 	}
 
-	return nil
+	return d.checkReceivedDataset(vol)
 }
 
 func (d *zfs) useSnapshotSendChain(srcVol Volume) (bool, error) {
@@ -972,14 +1005,6 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 				return err
 			}
 		}
-
-		// Mount the volume and ensure the permissions are set correctly inside the mounted volume.
-		err := vol.MountTask(func(_ string, _ *operations.Operation) error {
-			return vol.EnsureMountPath(false)
-		}, op)
-		if err != nil {
-			return err
-		}
 	}
 
 	// Pass allowUnsafeResize as true when resizing block backed filesystem volumes because we want to allow
@@ -993,9 +1018,21 @@ func (d *zfs) CreateVolumeFromCopy(vol Volume, srcVol Volume, copySnapshots bool
 
 	// Resize volume to the size specified. Only uses volume "size" property and does not use pool/defaults
 	// to give the caller more control over the size being used.
+	// This happens before the first mount so the zvol isn't hidden and re-exposed right before its volsize
+	// changes, that sequence races the asynchronous minor removal in ZFS 2.4 and crashes the kernel.
 	err = d.SetVolumeQuota(vol, vol.config["size"], allowUnsafeResize, op)
 	if err != nil {
 		return err
+	}
+
+	if vol.contentType == ContentTypeFS {
+		// Mount the volume and ensure the permissions are set correctly inside the mounted volume.
+		err := vol.MountTask(func(_ string, _ *operations.Operation) error {
+			return vol.EnsureMountPath(false)
+		}, op)
+		if err != nil {
+			return err
+		}
 	}
 
 	// All done.
@@ -2306,13 +2343,14 @@ func (d *zfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 // It keeps retrying every half a second until the context is canceled or expires.
 func (d *zfs) tryGetVolumeDiskPathFromDataset(ctx context.Context, dataset string) (string, error) {
 	for {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
-		}
-
 		diskPath, err := d.getVolumeDiskPathFromDataset(dataset)
 		if err == nil {
 			return diskPath, nil
+		}
+
+		// Checked after a first attempt as the context is cancelled during daemon shutdown.
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("Failed to locate zvol for %q: %w", dataset, ctx.Err())
 		}
 
 		time.Sleep(500 * time.Millisecond)
@@ -3271,37 +3309,10 @@ func (d *zfs) BackupVolume(vol Volume, writer instancewriter.InstanceWriter, bas
 
 		args = append(args, path)
 
-		// Create temporary file to store output of ZFS send.
-		backupsPath := internalUtil.VarPath("backups")
-		tmpFile, err := os.CreateTemp(backupsPath, fmt.Sprintf("%s_zfs", backup.WorkingDirPrefix))
-		if err != nil {
-			return fmt.Errorf("Failed to open temporary file for ZFS backup: %w", err)
-		}
+		// Stream the dataset to the backup.
+		d.logger.Debug("Generating optimized volume file", logger.Ctx{"sourcePath": path, "name": fileName})
 
-		defer logger.WarnOnErrorExcept(tmpFile.Close, []error{os.ErrClosed}, "Failed to close temporary file")
-		defer logger.WarnOnError(func() error { return os.Remove(tmpFile.Name()) }, "Failed to remove temporary file")
-
-		// Write the subvolume to the file.
-		d.logger.Debug("Generating optimized volume file", logger.Ctx{"sourcePath": path, "file": tmpFile.Name(), "name": fileName})
-
-		// Write the subvolume to the file.
-		err = subprocess.RunCommandWithFds(context.TODO(), nil, tmpFile, "zfs", args...)
-		if err != nil {
-			return err
-		}
-
-		// Get info (importantly size) of the generated file for tarball header.
-		tmpFileInfo, err := os.Lstat(tmpFile.Name())
-		if err != nil {
-			return err
-		}
-
-		err = writer.WriteFile(fileName, tmpFile.Name(), tmpFileInfo, false)
-		if err != nil {
-			return err
-		}
-
-		return tmpFile.Close()
+		return backupStreamCommand(writer, fileName, "zfs", args...)
 	}
 
 	// Handle snapshots.

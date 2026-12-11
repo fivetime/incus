@@ -18,7 +18,13 @@ func TestQemuConfigTemplates(t *testing.T) {
 
 	runTest := func(expected string, sections []cfg.Section) {
 		t.Run(expected, func(t *testing.T) {
-			actual := normalize(qemuStringifyCfg(sections...).String())
+			sb, err := qemuStringifyCfg(sections...)
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+				return
+			}
+
+			actual := normalize(sb.String())
 			expected = normalize(expected)
 			if actual != expected {
 				t.Errorf("Expected: %s. Got: %s", expected, actual)
@@ -1725,7 +1731,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				key3 = "value3"`,
 		}}
 		for _, tc := range testCases {
-			overridden, err := qemuRawCfgOverride(tc.cfg, tc.overrides)
+			overridden, err := qemuRawCfgOverride(tc.cfg, tc.overrides, false, false)
 			if err != nil {
 				t.Error(err)
 			}

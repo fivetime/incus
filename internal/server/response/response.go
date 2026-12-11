@@ -15,6 +15,8 @@ import (
 	"time"
 
 	incus "github.com/lxc/incus/v7/client"
+	clusterRequest "github.com/lxc/incus/v7/internal/server/cluster/request"
+	"github.com/lxc/incus/v7/internal/server/request"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
@@ -552,10 +554,10 @@ type forwardedResponse struct {
 
 // ForwardedResponse takes a request directed to a node and forwards it to
 // another node, writing back the response it gegs.
-func ForwardedResponse(client incus.InstanceServer, request *http.Request) Response {
+func ForwardedResponse(client incus.InstanceServer, req *http.Request) Response {
 	return &forwardedResponse{
 		client:  client,
-		request: request,
+		request: req,
 	}
 }
 
@@ -576,6 +578,11 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 		forwarded.Header.Set(key, r.request.Header.Get(key))
 	}
 
+	// The cluster user agents are only for the requests of the members themselves.
+	if r.request.Context().Value(request.CtxProtocol) != "cluster" && clusterRequest.UserAgentClientType(forwarded.Header.Get("User-Agent")) != clusterRequest.ClientTypeNormal {
+		forwarded.Header.Del("User-Agent")
+	}
+
 	forwarded.Header.Set("X-Incus-forwarded-host", r.request.Host)
 
 	httpClient, err := r.client.GetHTTPClient()
@@ -592,8 +599,11 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 		w.Header().Set(key, response.Header.Get(key))
 	}
 
-	if w.Header().Get("Connection") != "keep-alive" {
-		w.WriteHeader(response.StatusCode)
+	// Send the headers with no wait, long operations send body after completion this avoids ResponseHeaderTimeout errors on clients.
+	w.WriteHeader(response.StatusCode)
+	f, ok := w.(http.Flusher)
+	if ok {
+		f.Flush()
 	}
 
 	_, err = util.SafeCopy(w, response.Body)
@@ -654,6 +664,23 @@ type upgradeResponse struct {
 	cleanup  func()
 }
 
+var (
+	upgradedConnsMu sync.Mutex
+	upgradedConns   = map[*upgradeResponse]net.Conn{}
+)
+
+// CloseUpgradedConnections closes the hijacked connections whose request matches.
+func CloseUpgradedConnections(match func(r *http.Request) bool) {
+	upgradedConnsMu.Lock()
+	defer upgradedConnsMu.Unlock()
+
+	for resp, conn := range upgradedConns {
+		if match(resp.req) {
+			_ = conn.Close()
+		}
+	}
+}
+
 // String returns the response type name.
 func (r *upgradeResponse) String() string {
 	return r.protocol + " handler"
@@ -683,6 +710,17 @@ func (r *upgradeResponse) Render(w http.ResponseWriter) error {
 	}
 
 	defer logger.WarnOnErrorExcept(remoteConn.Close, []error{net.ErrClosed}, "Failed to close remote connection")
+
+	// Keep track of it so a lost trust can end it.
+	upgradedConnsMu.Lock()
+	upgradedConns[r] = remoteConn
+	upgradedConnsMu.Unlock()
+
+	defer func() {
+		upgradedConnsMu.Lock()
+		delete(upgradedConns, r)
+		upgradedConnsMu.Unlock()
+	}()
 
 	remoteTCP, _ := tcp.ExtractConn(remoteConn)
 	if remoteTCP != nil {

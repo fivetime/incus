@@ -964,8 +964,8 @@ func (d *lvm) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, op
 			return err
 		}
 
-		// On thick pools, discard the blocks in the additional space when the volume is grown.
-		if !d.usesThinpool() && oldSizeBytes < sizeBytes {
+		// On thick pools, discard the blocks in the additional space when a raw volume is grown.
+		if !d.usesThinpool() && !IsQcow2Block(vol) && oldSizeBytes < sizeBytes {
 			// Activate the volume for discarding.
 			activated, err := d.activateVolume(vol)
 			if err != nil {
@@ -1029,6 +1029,15 @@ func (d *lvm) GetVolumeDiskPath(vol Volume) (string, error) {
 	}
 
 	return "", ErrNotSupported
+}
+
+// GetVolumeDiskSize returns the size in bytes of a block volume without mounting it.
+func (d *lvm) GetVolumeDiskSize(vol Volume) (int64, error) {
+	if IsQcow2Block(vol) || !IsContentBlock(vol.contentType) {
+		return -1, ErrNotSupported
+	}
+
+	return d.logicalVolumeSize(d.lvmPath(d.config["lvm.vg_name"], vol.volType, vol.contentType, vol.name))
 }
 
 // ListVolumes returns a list of volumes in storage pool.
@@ -1241,11 +1250,15 @@ func (d *lvm) MountVolume(vol Volume, op *operations.Operation) error {
 			}
 
 			// VM config volumes are small and unmounted while stopped, so repair them when needed.
-			if vol.volType == VolumeTypeVM {
+			if vol.volType == VolumeTypeVM && !vol.mountReadOnly {
 				fsckIfErrors(volDevPath, fsType)
 			}
 
 			mountFlags, mountOptions := linux.ResolveMountOptions(strings.Split(vol.ConfigBlockMountOptions(), ","))
+			if vol.mountReadOnly {
+				mountFlags |= unix.MS_RDONLY
+			}
+
 			err = TryMount(volDevPath, mountPath, fsType, mountFlags, mountOptions)
 			if err != nil {
 				return fmt.Errorf("Failed to mount LVM logical volume: %w", err)
@@ -1333,6 +1346,26 @@ func (d *lvm) unmountVolume(vol Volume, keepBlockDev bool, op *operations.Operat
 			if refCount > 0 {
 				d.logger.Debug("Skipping unmount as in use", logger.Ctx{"volName": vol.name, "refCount": refCount})
 				return false, ErrInUse
+			}
+
+			// The config volume may be active without being mounted, e.g. after a failed live move.
+			if vol.IsVMBlock() {
+				fsVol := vol.NewVMBlockFilesystemVolume()
+
+				// The config volume can be mounted on its own, e.g. by backup file updates.
+				unlockFs, err := fsVol.MountLock()
+				if err != nil {
+					return false, err
+				}
+
+				if !fsVol.MountInUse() && !linux.IsMountPoint(fsVol.MountPath()) {
+					_, err = d.deactivateVolume(fsVol)
+				}
+
+				unlockFs()
+				if err != nil {
+					return false, err
+				}
 			}
 
 			_, err = d.deactivateVolume(vol)
@@ -1446,6 +1479,11 @@ func (d *lvm) RenameVolume(vol Volume, newVolName string, op *operations.Operati
 func (d *lvm) SetVolumeAccessMode(vol Volume, mode VolumeAccessMode) error {
 	// Custom block volumes get switched both ways when their dependent setting changes.
 	if !d.clustered || vol.IsSnapshot() || (vol.volType != VolumeTypeVM && !vol.IsCustomBlock()) {
+		return nil
+	}
+
+	// The caller's devices may be stale, the volume config tells whether it's still dependent.
+	if mode == VolumeAccessModeExclusive && !d.exclusiveVolume(vol) {
 		return nil
 	}
 
@@ -2232,7 +2270,8 @@ func (d *lvm) RestoreVolume(vol Volume, snapshotName string, op *operations.Oper
 				}
 
 				d.Logger().Debug("Copying block volume", logger.Ctx{"srcDevPath": srcDevPath, "targetPath": targetDevPath})
-				err = copyDevice(srcDevPath, targetDevPath)
+				// The target holds data, so zeroes must be written too.
+				err = copyDevice(srcDevPath, targetDevPath, false)
 				if err != nil {
 					return err
 				}

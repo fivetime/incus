@@ -49,6 +49,9 @@ import (
 	"github.com/lxc/incus/v7/shared/validate"
 )
 
+// FileMaxSize bounds the files read whole from an instance volume, as images and backups supply them.
+const FileMaxSize = 32 * 1024 * 1024
+
 // ValidDevices is linked from instance/drivers.validDevices to validate device config.
 var ValidDevices func(s *state.State, p api.Project, instanceType instancetype.Type, localDevices deviceConfig.Devices, expandedDevices deviceConfig.Devices) error
 
@@ -570,10 +573,11 @@ func ResolveImage(ctx context.Context, tx *db.ClusterTx, projectName string, sou
 }
 
 // SuitableArchitectures returns a slice of architecture ids based on an instance create request.
+// It may contact a remote image server, so it must not be called from within a transaction.
 //
 // An empty list indicates that the request may be handled by any architecture.
 // A nil list indicates that we can't tell at this stage, typically for private images.
-func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost) ([]int, error) {
+func SuitableArchitectures(ctx context.Context, s *state.State, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost) ([]int, error) {
 	// Handle cases where the architecture is already provided.
 	if slices.Contains([]string{"migration", "none"}, req.Source.Type) && req.Architecture != "" {
 		id, err := osarch.ArchitectureID(req.Architecture)
@@ -603,7 +607,15 @@ func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx
 	if req.Source.Type == "image" {
 		// Handle local images.
 		if req.Source.Server == "" {
-			_, img, err := tx.GetImageByFingerprintPrefix(ctx, sourceImageRef, cluster.ImageFilter{Project: &projectName})
+			var img *api.Image
+
+			err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+
+				_, img, err = tx.GetImageByFingerprintPrefix(ctx, sourceImageRef, cluster.ImageFilter{Project: &projectName})
+
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -729,6 +741,11 @@ func ValidName(instanceName string, isSnapshot bool) error {
 		// Snapshot part is more flexible, but doesn't allow space or / character.
 		if strings.ContainsAny(snapshotName, " /") {
 			return errors.New("Invalid instance snapshot name: Cannot contain space or / characters")
+		}
+
+		// The snapshot name is used as a path segment.
+		if slices.Contains([]string{"", ".", ".."}, snapshotName) {
+			return errors.New("Invalid instance snapshot name: Cannot be empty or a relative path")
 		}
 	} else {
 		if strings.Contains(instanceName, instance.SnapshotDelimiter) {
@@ -1014,14 +1031,14 @@ func CreateInternal(s *state.State, args db.InstanceArgs, op *operations.Operati
 			return fmt.Errorf("Unexpected instance database ID %d: %w", dbInst.ID, err)
 		}
 
-		newArgs, err := tx.InstancesToInstanceArgs(ctx, false, dbInst)
+		// Reload the profiles as the caller's copy may be stale.
+		newArgs, err := tx.InstancesToInstanceArgs(ctx, true, dbInst)
 		if err != nil {
 			return err
 		}
 
-		// Populate profile info that was already loaded.
+		// Carry the migration attempt, which isn't stored with the instance.
 		newInstArgs := newArgs[dbInst.ID]
-		newInstArgs.Profiles = args.Profiles
 		newInstArgs.MigrationAttempt = args.MigrationAttempt
 		args = newInstArgs
 
@@ -1229,9 +1246,19 @@ func SnapshotToProtobuf(snap *api.InstanceSnapshot) *migration.Snapshot {
 	archID, _ := osarch.ArchitectureID(snap.Architecture)
 	arch := int32(archID)
 	stateful := snap.Stateful
-	creationDate := snap.CreatedAt.UTC().Unix()
-	lastUsedDate := snap.LastUsedAt.UTC().Unix()
-	expiryDate := snap.ExpiresAt.UTC().Unix()
+	// Zero times are sent as 0 (unset).
+	var creationDate, lastUsedDate, expiryDate int64
+	if !snap.CreatedAt.IsZero() {
+		creationDate = snap.CreatedAt.Unix()
+	}
+
+	if !snap.LastUsedAt.IsZero() {
+		lastUsedDate = snap.LastUsedAt.Unix()
+	}
+
+	if !snap.ExpiresAt.IsZero() {
+		expiryDate = snap.ExpiresAt.Unix()
+	}
 
 	return &migration.Snapshot{
 		Name:         &snap.Name,
@@ -1294,16 +1321,17 @@ func SnapshotProtobufToInstanceArgs(s *state.State, inst Instance, snap *migrati
 		Project:      inst.Project().Name,
 	}
 
-	if snap.GetCreationDate() != 0 {
-		args.CreationDate = time.Unix(snap.GetCreationDate(), 0)
+	// Older servers send zero times as negative timestamps.
+	if snap.GetCreationDate() > 0 {
+		args.CreationDate = time.Unix(snap.GetCreationDate(), 0).UTC()
 	}
 
-	if snap.GetLastUsedDate() != 0 {
-		args.LastUsedDate = time.Unix(snap.GetLastUsedDate(), 0)
+	if snap.GetLastUsedDate() > 0 {
+		args.LastUsedDate = time.Unix(snap.GetLastUsedDate(), 0).UTC()
 	}
 
-	if snap.GetExpiryDate() != 0 {
-		args.ExpiryDate = time.Unix(snap.GetExpiryDate(), 0)
+	if snap.GetExpiryDate() > 0 {
+		args.ExpiryDate = time.Unix(snap.GetExpiryDate(), 0).UTC()
 	}
 
 	return &args, nil

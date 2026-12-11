@@ -745,6 +745,14 @@ func (d *nicOVN) checkAddressConflict() error {
 			return nil
 		}
 
+		// Our own instance may be mid-update, so check its pending devices rather than the database record.
+		if sameLogicalInstance {
+			nicConfig = d.inst.ExpandedDevices()[nicName]
+			if !network.DeviceUsesNetwork(d.network.Name(), d.network.Type(), nicConfig) {
+				return nil
+			}
+		}
+
 		// Check there isn't another instance with the same DNS name connected to managed network.
 		sameLogicalInstanceNestedNIC := sameLogicalInstance && (d.config["nested"] != "" || nicConfig["nested"] != "")
 		if d.network != nil && !sameLogicalInstanceNestedNIC && nicCheckDNSNameConflict(d.inst.Name(), inst.Name) {
@@ -1053,7 +1061,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 				}
 
 				integrationBridgeNICName = saveData["host_name"]
-				peerName, mtu, err = networkCreateVethPair(saveData["host_name"], d.config)
+				peerName, mtu, err = networkCreateVethPair(saveData["host_name"], nil, d.config)
 				if err != nil {
 					return nil, err
 				}
@@ -1065,7 +1073,7 @@ func (d *nicOVN) Start() (*deviceConfig.RunConfig, error) {
 
 				integrationBridgeNICName = saveData["host_name"]
 				peerName = saveData["host_name"] // VMs use the host_name to link to the TAP FD.
-				mtu, err = networkCreateTap(saveData["host_name"], d.config)
+				mtu, err = networkCreateTap(saveData["host_name"], nil, d.config)
 				if err != nil {
 					return nil, err
 				}
@@ -1563,8 +1571,32 @@ func (d *nicOVN) postStop() error {
 	return nil
 }
 
+// removeStaleHostPort removes the host interface and integration bridge port that an unclean stop left behind.
+func (d *nicOVN) removeStaleHostPort() {
+	hostName := d.staleHostInterface()
+	if hostName == "" {
+		return
+	}
+
+	vswitch, err := d.state.OVS()
+	if err == nil {
+		err = vswitch.DeleteBridgePort(context.TODO(), d.state.GlobalConfig.NetworkOVNIntegrationBridge(), hostName)
+	}
+
+	if err != nil {
+		d.logger.Warn("Failed detaching left over host interface", logger.Ctx{"interface": hostName, "err": err})
+	}
+
+	d.removeStaleHostInterface()
+}
+
 // Remove is run when the device is removed from the instance or the instance is deleted.
 func (d *nicOVN) Remove(cleanupDependencies bool) error {
+	// An accelerated NIC records a host device that must be kept.
+	if d.config["acceleration"] != "sriov" && d.config["acceleration"] != "vdpa" {
+		d.removeStaleHostPort()
+	}
+
 	// The network is nil when the device config failed validation (e.g. network still pending).
 	if d.network == nil {
 		return fmt.Errorf("Failed removing OVN port for NIC %q: network %q could not be loaded", d.name, d.config["network"])

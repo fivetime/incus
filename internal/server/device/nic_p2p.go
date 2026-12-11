@@ -275,7 +275,7 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 			return nil, err
 		}
 
-		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], d.config)
+		peerName, mtu, err = networkCreateVethPair(saveData["host_name"], nil, d.config)
 	} else if d.inst.Type() == instancetype.VM {
 		err = d.generateAndPersistHostName(saveData, "tap")
 		if err != nil {
@@ -283,7 +283,7 @@ func (d *nicP2P) Start() (*deviceConfig.RunConfig, error) {
 		}
 
 		peerName = saveData["host_name"] // VMs use the host_name to link to the TAP FD.
-		mtu, err = networkCreateTap(saveData["host_name"], d.config)
+		mtu, err = networkCreateTap(saveData["host_name"], nil, d.config)
 	}
 
 	if err != nil {
@@ -396,6 +396,13 @@ func (d *nicP2P) Stop() (*deviceConfig.RunConfig, error) {
 	}
 
 	return &runConf, nil
+}
+
+// Remove is run when the device is removed from the instance or the instance is deleted.
+func (d *nicP2P) Remove(cleanupDependencies bool) error {
+	d.removeStaleHostInterface()
+
+	return nil
 }
 
 // postStop is run after the device is removed from the instance.

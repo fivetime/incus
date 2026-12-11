@@ -136,6 +136,11 @@ func HTTPClient(certificate string, proxy proxyFunc) (*http.Client, error) {
 
 	// Setup redirect policy
 	myhttp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// Keep the limit of the default policy.
+		if len(via) >= 10 {
+			return errors.New("Stopped after 10 redirects")
+		}
+
 		// Replicate the headers
 		req.Header = via[len(via)-1].Header
 
@@ -346,7 +351,8 @@ func BearerToken(r *http.Request) string {
 		return ""
 	}
 
-	parts := strings.Split(auth, " ")
+	// Bound the split as the header is client controlled.
+	parts := strings.SplitN(auth, " ", 3)
 	if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
 		return ""
 	}
