@@ -73,20 +73,19 @@ test_interception() {
     # (its database listener is a socket) or environment may reach it. Check
     # from the host, as the guest may not be allowed to inspect the helper.
     fuse_helper_isolated() {
-        local pid
-        pid="$(pgrep -nx fuse2fs)"
-        [ -n "${pid}" ] || return 1
-        [ -n "$(ls /proc/"${pid}"/fd)" ] || return 1
-        if find /proc/"${pid}"/fd -mindepth 1 -printf "%l\n" | grep -q "^socket:"; then
+        helper_pid="$(pgrep -nx fuse2fs)"
+        [ -n "${helper_pid}" ] || return 1
+        [ -n "$(ls /proc/"${helper_pid}"/fd)" ] || return 1
+        if find /proc/"${helper_pid}"/fd -mindepth 1 -printf "%l\n" | grep -q "^socket:"; then
             return 1
         fi
 
         # mount.fuse may start the helper through a shell, which adds its own variables.
         if [ "${1:-}" = "fuseblk" ]; then
-            [ "$(tr '\0' '\n' < /proc/"${pid}"/environ)" = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ] || return 1
+            [ "$(tr '\0' '\n' < /proc/"${helper_pid}"/environ)" = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" ] || return 1
         fi
 
-        ! tr '\0' '\n' < /proc/"${pid}"/environ | grep -q "^INCUS_" || return 1
+        ! tr '\0' '\n' < /proc/"${helper_pid}"/environ | grep -q "^INCUS_" || return 1
     }
     fuse_helper_isolated
     incus exec c1 -- umount /mnt
