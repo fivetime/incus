@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -101,7 +102,7 @@ func canonicalBinding(binding Binding) (string, error) {
 	}{}
 	err := json.Unmarshal([]byte(binding.StorageIdentity), &identity)
 	if err != nil || identity.ID == "" || strings.Trim(identity.ID, "0123456789abcdef") != "" ||
-		identity.BlockNamePrefix != "rbd_data."+identity.ID || identity.PoolID > 1<<63-1 {
+		!rbdBlockNamePrefixMatches(identity.BlockNamePrefix, identity.ID) || identity.PoolID > 1<<63-1 {
 		return "", errors.New("Invalid immutable RBD identity")
 	}
 
@@ -382,4 +383,30 @@ func (m *Manager) Retire(ctx context.Context, token string) error {
 
 		return nil
 	})
+}
+
+// rbdBlockNamePrefixMatches reports whether prefix is the block name prefix
+// librbd gives the image with this ID. An image keeping its data in a separate
+// data pool (an erasure-coded pool behind a replicated metadata pool) gets
+// "rbd_data.<data pool ID>.<image ID>", every other image "rbd_data.<image ID>".
+// The data pool is fixed when the image is created, so either form is as
+// immutable as the ID itself.
+func rbdBlockNamePrefixMatches(prefix string, id string) bool {
+	rest, ok := strings.CutPrefix(prefix, "rbd_data.")
+	if !ok {
+		return false
+	}
+
+	if rest == id {
+		return true
+	}
+
+	dataPoolID, ok := strings.CutSuffix(rest, "."+id)
+	if !ok || dataPoolID == "" || (len(dataPoolID) > 1 && dataPoolID[0] == '0') {
+		return false
+	}
+
+	_, err := strconv.ParseInt(dataPoolID, 10, 64)
+
+	return err == nil && strings.Trim(dataPoolID, "0123456789") == ""
 }

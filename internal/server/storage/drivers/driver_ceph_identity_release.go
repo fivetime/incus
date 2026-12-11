@@ -58,6 +58,32 @@ func isLowercaseHexString(value string) bool {
 	return value != ""
 }
 
+// rbdBlockNamePrefixMatches reports whether prefix is the block name prefix
+// librbd gives the image with this ID. An image keeping its data in a separate
+// data pool (an erasure-coded pool behind a replicated metadata pool) gets
+// "rbd_data.<data pool ID>.<image ID>", every other image "rbd_data.<image ID>".
+// The data pool is fixed when the image is created, so either form is as
+// immutable as the ID itself.
+func rbdBlockNamePrefixMatches(prefix string, id string) bool {
+	rest, ok := strings.CutPrefix(prefix, "rbd_data.")
+	if !ok {
+		return false
+	}
+
+	if rest == id {
+		return true
+	}
+
+	dataPoolID, ok := strings.CutSuffix(rest, "."+id)
+	if !ok || dataPoolID == "" || (len(dataPoolID) > 1 && dataPoolID[0] == '0') {
+		return false
+	}
+
+	_, err := strconv.ParseInt(dataPoolID, 10, 64)
+
+	return err == nil && strings.Trim(dataPoolID, "0123456789") == ""
+}
+
 func (i cephRBDVolumeIdentity) validate() error {
 	if i.ID == "" || i.BlockNamePrefix == "" {
 		return errors.New("RBD image information has an incomplete immutable identity")
@@ -67,7 +93,7 @@ func (i cephRBDVolumeIdentity) validate() error {
 		return fmt.Errorf("Invalid RBD image ID %q: expected canonical lowercase hexadecimal", i.ID)
 	}
 
-	if i.BlockNamePrefix != "rbd_data."+i.ID {
+	if !rbdBlockNamePrefixMatches(i.BlockNamePrefix, i.ID) {
 		return errors.New("RBD block name prefix does not match the immutable image ID")
 	}
 
