@@ -2479,10 +2479,9 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 				logger.Warn("Failed to create fuseblk mount for syscall interception", ctx)
 			}
 		} else {
-			_, _, err = subprocess.RunCommandSplit(
+			// mount.fuse belongs to the instance, don't collect its output.
+			cmd := exec.CommandContext(
 				context.TODO(),
-				nil,
-				[]*os.File{pidFd},
 				localUtil.GetExecPath(),
 				"forksyscall",
 				"mount",
@@ -2497,6 +2496,10 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 				args.target,
 				fuseOpts,
 			)
+
+			cmd.ExtraFiles = []*os.File{pidFd}
+
+			err = cmd.Run()
 		}
 	} else {
 		_, _, err = subprocess.RunCommandSplit(
