@@ -95,6 +95,16 @@ test_interception() {
         if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
             grep -q "^0::.*/lxc\.payload\." /proc/"${helper_pid}"/cgroup || return 1
         fi
+
+        # It is in the instance's namespaces, not the daemon's: from the
+        # host's network namespace it would bypass the instance's interfaces.
+        init_pid="$(incus query /1.0/instances/c1/state | jq -r .pid)"
+        for ns in user pid mnt net ipc uts cgroup; do
+            [ "$(readlink /proc/"${helper_pid}"/ns/"${ns}")" = "$(readlink /proc/"${init_pid}"/ns/"${ns}")" ] || return 1
+        done
+
+        # It has the caller's resource limits, not the daemon's.
+        [ "$(grep "^Max open files" /proc/"${helper_pid}"/limits)" = "$(grep "^Max open files" /proc/"${init_pid}"/limits)" ] || return 1
     }
     fuse_helper_isolated
     incus exec c1 -- umount /mnt

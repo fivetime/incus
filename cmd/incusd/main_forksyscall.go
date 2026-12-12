@@ -18,6 +18,7 @@ package main
 #include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -181,6 +182,35 @@ static bool join_caller_cgroup(int cgroup_procs_fd)
 		return true;
 
 	return write(cgroup_procs_fd, "0", 1) == 1;
+}
+
+// The FUSE server of an intercepted mount runs a binary of the instance on
+// its behalf, as if the caller had started it. Besides the user, PID and
+// mount namespaces it must therefore be in the caller's network, IPC, UTS and
+// cgroup namespaces: left in the daemon's, it would reach the host's network
+// without passing the instance's interfaces and their filtering. Called as
+// the daemon, before the user namespace changes. A server that can't be
+// placed there isn't started.
+static void join_caller_namespaces(int pidfd, int ns_fd)
+{
+	if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP))
+		die("error: failed to move the FUSE helper into the caller's namespaces");
+}
+
+// Gives the calling process the resource limits of the process that called
+// mount(), in place of the daemon's. Called as the daemon, which may raise
+// as well as lower them.
+static void take_caller_rlimits(pid_t pid)
+{
+	struct rlimit lim;
+
+	for (int resource = 0; resource < RLIM_NLIMITS; resource++) {
+		if (prlimit(pid, resource, NULL, &lim) < 0)
+			die("error: failed to read the caller's resource limits");
+
+		if (setrlimit(resource, &lim) < 0)
+			die("error: failed to apply the caller's resource limits");
+	}
 }
 
 static bool acquire_final_creds(pid_t pid, uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
@@ -680,6 +710,9 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 		devnull_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
 		if (devnull_fd < 0)
 			die("error: failed to open /dev/null for the FUSE helper");
+
+		take_caller_rlimits(pid);
+		join_caller_namespaces(pidfd, ns_fd);
 
 		attach_userns_fd(ns_fd);
 
@@ -1320,8 +1353,17 @@ static void mount_emulate(void)
 					      flags, dev_major, dev_minor);
 
 	if (use_fuse) {
-		// Opened before the namespaces change; see the helper below.
+		// mount.fuse and the server it starts are the instance's
+		// processes: this process, which becomes their parent, takes
+		// on the caller's cgroup, limits and namespaces while it is
+		// still the daemon, the cgroup first so that the move doesn't
+		// depend on what the new cgroup namespace shows.
 		cgroup_procs_fd = open_caller_cgroup_procs(pid);
+		if (!join_caller_cgroup(cgroup_procs_fd))
+			die("error: failed to move the FUSE helper into the caller's cgroup");
+
+		take_caller_rlimits(pid);
+		join_caller_namespaces(pidfd, ns_fd);
 
 		attach_userns_fd(ns_fd);
 
@@ -1362,13 +1404,6 @@ static void mount_emulate(void)
 			fuse_source = advance_arg(true);
 			fuse_target = advance_arg(true);
 			fuse_opts = advance_arg(true);
-
-			// mount.fuse and the server it starts are the
-			// instance's processes: put them under its limits.
-			if (!join_caller_cgroup(cgroup_procs_fd)) {
-				fprintf(stderr, "mount: failed to move the FUSE helper into the caller's cgroup: %d", errno);
-				_exit(EXIT_FAILURE);
-			}
 
 			// Don't leak the daemon's descriptors or environment into the container's mount.fuse.
 			if (incus_close_range(STDERR_FILENO + 1, UINT_MAX, CLOSE_RANGE_UNSHARE) < 0)
