@@ -90,6 +90,11 @@ test_interception() {
         fi
 
         ! tr '\0' '\n' < /proc/"${helper_pid}"/environ | grep -q "^INCUS_" || return 1
+
+        # It runs under the instance's limits, not in the daemon's cgroup.
+        if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
+            grep -q "^0::.*/lxc\.payload\." /proc/"${helper_pid}"/cgroup || return 1
+        fi
     }
     fuse_helper_isolated
     incus exec c1 -- umount /mnt
