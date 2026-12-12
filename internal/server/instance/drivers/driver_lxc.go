@@ -4043,14 +4043,16 @@ func (d *lxc) onStop(args map[string]string) error {
 
 		// Remove directory ownership (to avoid issue if uidmap is reused)
 		err := os.Chown(d.Path(), 0, 0)
-		if err != nil {
-			op.Done(fmt.Errorf("Failed clearing ownership: %w", err))
-			return
+		if err == nil {
+			err = os.Chmod(d.Path(), 0o100)
 		}
 
-		err = os.Chmod(d.Path(), 0o100)
-		if err != nil {
-			op.Done(fmt.Errorf("Failed clearing permissions: %w", err))
+		// A filesystem that went read-only on an error must still be unmounted,
+		// which also takes the directory out of reach.
+		if errors.Is(err, unix.EROFS) {
+			d.logger.Warn("Couldn't clear directory ownership on read-only filesystem", logger.Ctx{"path": d.Path()})
+		} else if err != nil {
+			op.Done(fmt.Errorf("Failed clearing ownership: %w", err))
 			return
 		}
 
