@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/lxc/incus/v7/internal/instancewriter"
 	"github.com/lxc/incus/v7/internal/linux"
@@ -246,6 +248,28 @@ func (d *cephext) existingMountMatchesTarget(vol Volume) (bool, error) {
 	return cephextExistingMountMatchesTarget(mountInfo, mappings), nil
 }
 
+// cephextMountOptions returns the mount options for an externally managed
+// filesystem. The ext4 error behavior otherwise comes from the superblock,
+// which the external owner controls, so it is always set here. A value from the
+// volume or pool configuration is kept.
+func cephextMountOptions(fsType string, options string) string {
+	if fsType != "ext4" {
+		return options
+	}
+
+	for option := range strings.SplitSeq(options, ",") {
+		if strings.HasPrefix(option, "errors=") {
+			return options
+		}
+	}
+
+	if options == "" {
+		return "errors=remount-ro"
+	}
+
+	return options + ",errors=remount-ro"
+}
+
 // MountVolume refuses to bring an externally managed image into use when it is
 // already in use elsewhere, then mounts it as usual.
 func (d *cephext) MountVolume(vol Volume, op *operations.Operation) error {
@@ -293,6 +317,16 @@ func (d *cephext) MountVolume(vol Volume, op *operations.Operation) error {
 		}
 	} else if len(status.Watchers) > 0 {
 		return fmt.Errorf("RBD image %q is already in use (%d watcher(s))", vol.config["ceph.rbd.image_name"], len(status.Watchers))
+	}
+
+	if vol.contentType == ContentTypeFS {
+		// The volume shares its config map with the caller.
+		vol.config = maps.Clone(vol.config)
+		if vol.config == nil {
+			vol.config = map[string]string{}
+		}
+
+		vol.config["block.mount_options"] = cephextMountOptions(vol.ConfigBlockFilesystem(), vol.ConfigBlockMountOptions())
 	}
 
 	return d.ceph.MountVolume(vol, op)

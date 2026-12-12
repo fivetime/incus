@@ -139,3 +139,26 @@ func Test_cephext_deleteVolumeOnlyReleasesLocalClaim(t *testing.T) {
 		t.Fatalf("DeleteVolume changed external RBD image reference to %q", vol.Config()["ceph.rbd.image_name"])
 	}
 }
+
+func Test_cephextMountOptions(t *testing.T) {
+	tests := []struct {
+		name    string
+		fsType  string
+		options string
+		want    string
+	}{
+		{"default options", "ext4", "discard", "discard,errors=remount-ro"},
+		{"no options", "ext4", "", "errors=remount-ro"},
+		{"configured behavior is kept", "ext4", "discard,errors=continue", "discard,errors=continue"},
+		{"other filesystem", "xfs", "discard", "discard"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := cephextMountOptions(tt.fsType, tt.options)
+			if got != tt.want {
+				t.Fatalf("cephextMountOptions(%q, %q) = %q, want %q", tt.fsType, tt.options, got, tt.want)
+			}
+		})
+	}
+}
