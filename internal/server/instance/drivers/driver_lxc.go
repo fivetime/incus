@@ -8034,7 +8034,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			return err
 		}
 
-		if args.ClusterMoveSourceName != d.name {
+		if migrationCreatesCopy(args.ClusterMoveSourceName, d.name, sharedStorage, d.migrationAttempt) {
 			err = d.DeferTemplateApply(instance.TemplateTriggerCopy)
 			if err != nil {
 				return err
