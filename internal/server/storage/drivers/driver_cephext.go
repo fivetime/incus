@@ -18,6 +18,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/internal/server/rootfsidmap"
 	"github.com/lxc/incus/v7/shared/api"
+	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/revert"
 	"github.com/lxc/incus/v7/shared/subprocess"
 	"github.com/lxc/incus/v7/shared/units"
@@ -190,6 +191,19 @@ func (d *cephext) CreateVolume(vol Volume, filler *VolumeFiller, op *operations.
 				if err != nil {
 					return fmt.Errorf("Validate rootfs ID map provenance: %w", err)
 				}
+			}
+
+			// The external owner usually creates the image larger than the
+			// filesystem it copied into it, and later size changes are only
+			// applied when the configured size differs, so fill the device now.
+			// The claimed filesystem is usable as it is, don't fail over this.
+			_, devPath, err := d.getRBDMappedDevPath(vol, false)
+			if err == nil {
+				err = growFileSystem(vol.ConfigBlockFilesystem(), devPath, vol)
+			}
+
+			if err != nil {
+				d.logger.Warn("Failed growing the claimed filesystem to its device size", logger.Ctx{"image": vol.config["ceph.rbd.image_name"], "err": err})
 			}
 
 			return nil
@@ -436,6 +450,26 @@ func (d *cephext) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 		return nil
 	}
 
+	if vol.contentType == ContentTypeFS {
+		// Let the mount map the device. Mapping it here first would leave a
+		// watcher on the image that MountVolume takes for another user of it
+		// when the volume isn't mounted yet.
+		return vol.MountTask(func(mountPath string, op *operations.Operation) error {
+			_, devPath, err := d.getRBDMappedDevPath(vol, false)
+			if err != nil {
+				return err
+			}
+
+			err = cephextCheckQuota(sizeBytes, devPath)
+			if err != nil {
+				return err
+			}
+
+			// Idempotent, a no-op when the filesystem already fills the device.
+			return growFileSystem(vol.ConfigBlockFilesystem(), devPath, vol)
+		}, op)
+	}
+
 	// Activate the volume to read the device's actual size.
 	ourMap, devPath, err := d.getRBDMappedDevPath(vol, true)
 	if err != nil {
@@ -446,6 +480,11 @@ func (d *cephext) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 		defer func() { _ = d.rbdUnmapVolume(vol, true) }()
 	}
 
+	return cephextCheckQuota(sizeBytes, devPath)
+}
+
+// cephextCheckQuota verifies that a requested size is the size of the device.
+func cephextCheckQuota(sizeBytes int64, devPath string) error {
 	actualSizeBytes, err := BlockDiskSizeBytes(devPath)
 	if err != nil {
 		return fmt.Errorf("Error getting current size: %w", err)
@@ -461,15 +500,6 @@ func (d *cephext) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool
 		// refused rather than recording a size that doesn't match reality or
 		// silently growing beyond what was asked for.
 		return fmt.Errorf("Volume size must match the externally managed device size of %d bytes: %w", actualSizeBytes, ErrCannotBeShrunk)
-	}
-
-	// The requested size matches the device, grow the contained filesystem to
-	// fill it (idempotent, a no-op when it already does).
-	if vol.contentType == ContentTypeFS {
-		err = growFileSystem(vol.ConfigBlockFilesystem(), devPath, vol)
-		if err != nil {
-			return err
-		}
 	}
 
 	return nil
