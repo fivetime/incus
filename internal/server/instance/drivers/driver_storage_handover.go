@@ -74,6 +74,15 @@ func claimSharedStorageMigrationTarget(sharedStorage bool, conn io.Reader, guard
 	return claim()
 }
 
+// migrationCreatesCopy returns whether a received migration makes a new instance
+// rather than moving an existing one. The copy templates of an image rewrite files
+// such as /etc/hosts and /etc/hostname, so they must not be applied to an instance
+// that only changes servers. Besides a cluster move, the root of a moved instance is
+// handed over on shared storage, or its migration was registered as an attempt.
+func migrationCreatesCopy(clusterMoveSourceName string, name string, sharedStorage bool, migrationAttempt string) bool {
+	return clusterMoveSourceName != name && !sharedStorage && migrationAttempt == ""
+}
+
 func withMigrationAttemptGuard(guard func() error, phase string, action func() error) error {
 	if guard != nil {
 		err := guard()

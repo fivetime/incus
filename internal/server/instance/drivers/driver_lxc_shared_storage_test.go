@@ -29,6 +29,31 @@ func TestSharedStorageHandoverDriverIdentityIsVersioned(t *testing.T) {
 	}
 }
 
+func TestMigrationCreatesCopy(t *testing.T) {
+	tests := []struct {
+		name                  string
+		clusterMoveSourceName string
+		sharedStorage         bool
+		migrationAttempt      string
+		expected              bool
+	}{
+		{name: "plain copy", expected: true},
+		{name: "cluster move to a new name", clusterMoveSourceName: "c2", expected: true},
+		{name: "cluster move", clusterMoveSourceName: "c1", expected: false},
+		{name: "shared storage handover", sharedStorage: true, expected: false},
+		{name: "registered migration attempt", migrationAttempt: "8a5d8a4e-5c1f-4c7a-9d0c-6f0f0f5d1c11", expected: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			actual := migrationCreatesCopy(test.clusterMoveSourceName, "c1", test.sharedStorage, test.migrationAttempt)
+			if actual != test.expected {
+				t.Fatalf("migrationCreatesCopy() = %v, want %v", actual, test.expected)
+			}
+		})
+	}
+}
+
 func TestSharedStorageHandoverReadinessFencesClaim(t *testing.T) {
 	var conn bytes.Buffer
 	err := signalSharedStorageHandoverReady(&conn)
