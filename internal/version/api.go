@@ -642,6 +642,7 @@ var APIExtensions = []string{
 	"container_syscall_intercept_ioctl_resize_fs",
 	"container_syscall_intercept_mount_lxcfs",
 	"container_syscall_intercept_mount_fuseblk_remount",
+	"storage_backup_refresh_ownership",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

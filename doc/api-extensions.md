@@ -4235,3 +4235,15 @@ ignores it for FUSE. The caller must hold `CAP_SYS_ADMIN` in the instance's
 own user namespace, the target must be the root of a `fuseblk` mount on one
 of the instance's `unix-block` devices, and bind and move remounts are left
 to the kernel.
+
+## `storage_backup_refresh_ownership`
+
+A change to an instance or to one of its profiles refreshes its `backup.yaml`,
+which mounts the root of a stopped instance. That mount is now skipped for a
+root that the instance may not own:
+
+* a shared `ceph` root whose ownership was taken over by another server;
+* any root on a `cephext` pool that is not mounted, because its external
+  owner may have attached the image elsewhere.
+
+The file is refreshed when the instance next starts.

@@ -9278,7 +9278,30 @@ func (b *backend) UpdateInstanceBackupFile(inst instance.Instance, snapshots boo
 	l.Debug("UpdateInstanceBackupFile started")
 	defer l.Debug("UpdateInstanceBackupFile finished")
 
+	if !instanceBackupFileRefreshMounts(b.driver.Info().Name) {
+		volType, err := InstanceTypeToVolumeType(inst.Type())
+		if err != nil {
+			return err
+		}
+
+		vol := b.GetVolume(volType, InstanceContentType(inst), project.Instance(inst.Project().Name, inst.Name()), nil)
+		if !linux.IsMountPoint(vol.MountPath()) {
+			l.Debug("Skipping backup.yaml refresh of an unmounted externally managed root")
+			return nil
+		}
+	}
+
 	return b.writeInstanceBackupFile(inst, snapshots, false, op)
+}
+
+// instanceBackupFileRefreshMounts reports whether a refresh of backup.yaml may
+// mount the instance's root for it. The owner of an externally managed image
+// can attach it to another server whenever it is not in use here, and nothing
+// on the image tells this server so. A refresh is a copy of what the database
+// holds, so it waits for the next start, which mounts the root on its owner's
+// request.
+func instanceBackupFileRefreshMounts(driverName string) bool {
+	return driverName != "cephext"
 }
 
 // writeInstanceBackupFile writes the instance's backup.yaml file, optionally without the pool config.
@@ -9315,6 +9338,19 @@ func (b *backend) writeInstanceBackupFile(inst instance.Instance, snapshots bool
 	// Only need to activate and mount the VM's config volume.
 	if inst.Type() == instancetype.VM {
 		vol = vol.NewVMBlockFilesystemVolume()
+	}
+
+	// A record whose shared root was taken over by another server must not
+	// mount it. Only a start and a delete checked that; this mount did not.
+	err = b.validateSharedRootOwnership(inst, vol)
+	if err != nil {
+		if stripPoolConfig {
+			return err
+		}
+
+		// A refresh is a copy of what the database holds.
+		b.logger.Warn("Skipping backup.yaml refresh of a root this instance does not own", logger.Ctx{"project": inst.Project().Name, "instance": inst.Name(), "err": err})
+		return nil
 	}
 
 	// Update pool information in the backup.yaml file.
