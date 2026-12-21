@@ -204,7 +204,7 @@ update-schema:
 # doc: Update API schema
 update-api:
 ifeq "$(INCUS_OFFLINE)" ""
-	(cd / ; $(GO) install -v -x github.com/go-swagger/go-swagger/cmd/swagger@master)
+	(cd / ; $(GO) install -v -x github.com/go-swagger/go-swagger/cmd/swagger@5a9053ee048c)
 endif
 	swagger generate spec -o doc/rest-api.yaml -w ./cmd/incusd -m
 
