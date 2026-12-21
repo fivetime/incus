@@ -6745,6 +6745,15 @@ definitions:
                     pidfd: "true"
                 type: object
                 x-go-name: LXCFeatures
+            migration_mounts:
+                additionalProperties:
+                    $ref: '#/definitions/ServerMigrationMount'
+                description: |-
+                    Mounts in the daemon's mount namespace that instances bind mount from, by path
+
+                    API extension: migration_mount_facts
+                type: object
+                x-go-name: MigrationMounts
             os_name:
                 description: |-
                     Name of the operating system (Linux distribution)
@@ -6827,6 +6836,36 @@ definitions:
                 type: string
                 x-go-name: StorageVersion
         title: ServerEnvironment represents the read-only environment fields of a server configuration.
+        type: object
+        x-go-package: github.com/lxc/incus/v7/shared/api
+    ServerMigrationMount:
+        properties:
+            fstype:
+                description: Filesystem type
+                example: tmpfs
+                type: string
+                x-go-name: FSType
+            mountpoint:
+                description: Mount point of the mount holding the path
+                example: /var/lib/incus/guestapi
+                type: string
+                x-go-name: Mountpoint
+            options:
+                description: Sorted per-mount attributes that are locked inside a user namespace, with one access time mode
+                example:
+                    - nodev
+                    - nosuid
+                    - relatime
+                items:
+                    type: string
+                type: array
+                x-go-name: Options
+            propagation:
+                description: Mount propagation (private, shared, slave, "shared,slave" or unbindable)
+                example: shared
+                type: string
+                x-go-name: Propagation
+        title: ServerMigrationMount represents the mount that holds a path instances bind mount from.
         type: object
         x-go-package: github.com/lxc/incus/v7/shared/api
     ServerPut:

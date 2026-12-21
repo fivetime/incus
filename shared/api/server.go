@@ -7,6 +7,29 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
+// ServerMigrationMount represents the mount that holds a path instances bind mount from.
+//
+// swagger:model
+//
+// API extension: migration_mount_facts.
+type ServerMigrationMount struct {
+	// Mount point of the mount holding the path
+	// Example: /var/lib/incus/guestapi
+	Mountpoint string `json:"mountpoint" yaml:"mountpoint"`
+
+	// Filesystem type
+	// Example: tmpfs
+	FSType string `json:"fstype" yaml:"fstype"`
+
+	// Sorted per-mount attributes that are locked inside a user namespace, with one access time mode
+	// Example: ["nodev", "nosuid", "relatime"]
+	Options []string `json:"options" yaml:"options"`
+
+	// Mount propagation (private, shared, slave, "shared,slave" or unbindable)
+	// Example: shared
+	Propagation string `json:"propagation" yaml:"propagation"`
+}
+
 // ServerEnvironment represents the read-only environment fields of a server configuration.
 type ServerEnvironment struct {
 	// SHA256 of the CRIU executable in the daemon environment, or empty if unavailable.
@@ -60,6 +83,11 @@ type ServerEnvironment struct {
 	// Kernel version
 	// Example: 5.4.0-36-generic
 	KernelVersion string `json:"kernel_version" yaml:"kernel_version"`
+
+	// Mounts in the daemon's mount namespace that instances bind mount from, by path
+	//
+	// API extension: migration_mount_facts
+	MigrationMounts map[string]ServerMigrationMount `json:"migration_mounts" yaml:"migration_mounts"`
 
 	// Map of LXC features that were tested on startup
 	// Example: {"cgroup2": "true", "devpts_fd": "true", "pidfd": "true"}

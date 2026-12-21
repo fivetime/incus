@@ -4247,3 +4247,19 @@ root that the instance may not own:
   owner may have attached the image elsewhere.
 
 The file is refreshed when the instance next starts.
+
+## `migration_mount_facts`
+
+Adds `environment.migration_mounts` to the authenticated server information
+response. For each path that instances bind mount from (`/dev`, `/dev/mqueue`,
+`/dev/pts`, `/dev/shm`, `/proc`, `/sys`, `/sys/fs/cgroup`, the daemon's state
+directory with its `devices`, `guestapi` and `shmounts` directories, and the
+LXCFS directory) it reports the mount that holds the path in the daemon's
+mount namespace: its mount point, file system type, propagation and the
+per-mount attributes that the kernel locks inside a user namespace (`ro`,
+`nosuid`, `nodev`, `noexec`, `nodiratime` and the access time mode).
+
+A bind mount restored by CRIU keeps the attributes it had on the source, so
+two servers that differ in these facts cannot live migrate containers to each
+other. A path that does not exist is left out, and the map is empty when the
+mount table cannot be read.
