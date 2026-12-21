@@ -376,6 +376,9 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 
 	// Unknown or changing binaries are not suitable for migration admission.
 	env.CRIUSHA256, _ = localUtil.CRIUSHA256()
+
+	// An unreadable mount table is reported as no facts, which a migration check must refuse.
+	env.MigrationMounts, _ = localUtil.MigrationMounts(localUtil.MigrationMountPaths(s.OS.VarDir))
 	env.KernelFeatures = map[string]string{}
 
 	drivers := instanceDrivers.DriverStatuses()
