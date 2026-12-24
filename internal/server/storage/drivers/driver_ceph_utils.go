@@ -1503,7 +1503,31 @@ func (d *ceph) ReleaseVolumeDetachedLocalState(vol Volume, expectedStorageIdenti
 
 	defer unlock()
 
-	return d.releaseCephVolumeLocalStateLocked(vol, identity, true)
+	err = d.releaseCephVolumeLocalStateLocked(vol, identity, true)
+	if err != nil {
+		return err
+	}
+
+	// The volume itself stays for its new owner, but its mount point is this host's.
+	if vol.contentType == ContentTypeFS {
+		err = removeEmptyMountPath(vol.MountPath())
+		if err != nil {
+			d.logger.Warn("Kept the mount path of a released volume", logger.Ctx{"volume": vol.Name(), "err": err})
+		}
+	}
+
+	return nil
+}
+
+// removeEmptyMountPath removes a mount point directory that is no longer mounted. It never
+// removes content: a directory that still holds entries, or is still a mount point, is kept.
+func removeEmptyMountPath(path string) error {
+	err := unix.Rmdir(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("Failed to remove %q: %w", path, err)
+	}
+
+	return nil
 }
 
 func runVolumeIdentityBoundAction(vol Volume, expectedStorageIdentity string, getIdentity func(Volume) (string, error), action func() error) error {
