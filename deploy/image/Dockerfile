@@ -63,7 +63,7 @@ RUN cc -O2 -Wall -Wextra -Werror deploy/image/daemon-parent.c -o /out/daemon-par
 FROM ${ALPINE_IMAGE} AS criu-build
 
 # Includes cgroup/FD restore and ramfs fixes and rejects unrecoverable writable PSI FDs.
-ARG CRIU_COMMIT=65032f53c63a9c716345b02c97c114f4f71fe376
+ARG CRIU_COMMIT=7e3cde2e2596f2e62af7a76a299487f1634adc0b
 
 RUN apk add --no-cache \
       bash \
