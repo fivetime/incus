@@ -13,6 +13,9 @@ const IndexHeaderVersion uint32 = 1
 // ControlMessageTimeout bounds migration control messages and failure acknowledgements.
 const ControlMessageTimeout = 2 * time.Minute
 
+// MaxExtraConns is how many additional connections a migration channel accepts.
+const MaxExtraConns = 16
+
 // ControlResponse encapsulates MigrationControl with a receive error.
 type ControlResponse struct {
 	migration.MigrationControl

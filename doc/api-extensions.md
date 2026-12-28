@@ -1375,7 +1375,7 @@ Introduces the `ipv4.routes` and `ipv6.routes` setting on `physical` networks th
 allowed to be used in child OVN networks in their `ipv4.routes.external` and `ipv6.routes.external` settings.
 
 Introduces the `restricted.networks.subnets` project setting that specifies which external subnets are allowed to
-be used by OVN networks inside the project (if not set then all routes defined on the uplink network are allowed).
+be used by OVN networks inside the project (if not set then a restricted project can't use any external subnet).
 
 ## `network_ovn_nat`
 
@@ -3799,6 +3799,47 @@ Descriptions are matched to aliases in order: the first `description` goes with 
 For example, `alias=web&alias=db&description=Web+server&description=Database` creates `web` with the description `Web server` and `db` with the description `Database`.
 
 Aliases without a matching `description` get an empty description.
+
+## `projects_restricted_migrations_servers`
+
+Adds the `restricted.migrations.servers` project configuration option, the list of servers that `pull` and `push` mode migrations can connect to from a restricted project.
+Without it, restricted projects keep refusing both modes.
+
+## `projects_restricted_networks_peers`
+
+Adds the `restricted.networks.peers` project option, the list of projects whose networks a restricted project may peer its own networks with.
+Without it, a restricted project can only peer networks within the project.
+
+## `authorization_view_sensitive`
+
+Adds the `can_view_sensitive` entitlement to instances and profiles.
+Clients that can view an instance, instance snapshot or profile but hold neither `can_view_sensitive` nor `can_edit` on it no longer get its `cloud-init.*`, `environment.*`, `systemd.credential.*`, `systemd.credential-binary.*` and `user.*` configuration keys.
+See {ref}`authorization-sensitive-config`.
+
+## `network_type_routed`
+
+Adds support for managed `routed` networks.
+
+Managed `routed` networks can be created and linked to NIC devices using the NIC `network` property.
+Their `ipv4.subnets` and `ipv6.subnets` restrict the NIC `ipv4.address` and `ipv6.address`, and they can provide routed NIC defaults such as `vrf` and host routing table settings.
+NICs get one address per family, assigned from the subnets if not configured and recorded in `volatile.<name>.ipv4.address` and `volatile.<name>.ipv6.address`.
+
+For virtual machines, the NIC's addresses are handed out over DHCP as a `/32` and over DHCPv6 as a `/128` behind the host-side gateways.
+This is controlled by the new `ipv4.dhcp` and `ipv6.dhcp` keys, with `dns.nameservers` setting the advertised DNS servers.
+
+## `logging_loki_tenant`
+
+Adds a new `logging.NAME.target.tenant` server configuration key to set the tenant ID (`X-Scope-OrgID` header) used when sending events to a multi-tenant Loki server.
+
+## `amd_sev_snp`
+
+Adds support for AMD SEV-SNP (Secure Nested Paging) for virtual machines through the new `security.sev.policy.snp` configuration key.
+
+## `instances_debug_repair_discard_bitmaps`
+
+Adds `discard-bitmaps` as an instance repair action (`POST /1.0/instances/{name}/debug/repair`).
+It discards the dirty bitmaps saved for the disks of a stopped virtual machine, for use when they keep it from starting.
+The incremental backup state is lost, so the next backup of the instance has to be a full one.
 
 ## `instance_storage_handover`
 

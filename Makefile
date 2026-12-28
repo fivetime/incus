@@ -154,8 +154,10 @@ ifneq "$(INCUS_OFFLINE)" ""
 	exit 1
 endif
 	$(GO) get -t -v -u ./...
-	# Pin pflag to v1.0.10
+	# Pin pflag to v1.0.10 (newer breaks CLI bool rendering)
 	$(GO) get github.com/spf13/pflag@v1.0.10
+	# Pin bart to v0.30.0 (gobgp v4.12.0 doesn't build with newer)
+	$(GO) get github.com/gaissmai/bart@v0.30.0
 	$(GO) mod tidy --go=1.26.10
 	$(GO) get toolchain@none
 
@@ -204,7 +206,7 @@ update-schema:
 # doc: Update API schema
 update-api:
 ifeq "$(INCUS_OFFLINE)" ""
-	(cd / ; $(GO) install -v -x github.com/go-swagger/go-swagger/cmd/swagger@5a9053ee048c)
+	(cd / ; $(GO) install -v -x github.com/go-swagger/go-swagger/cmd/swagger@9f518da1fd80)
 endif
 	swagger generate spec -o doc/rest-api.yaml -w ./cmd/incusd -m
 
@@ -296,7 +298,11 @@ ifeq "$(INCUS_OFFLINE)" ""
 	(cd / ; $(GO) install -v -x golang.org/x/lint/golint@latest)
 endif
 	CGO_LDFLAGS_ALLOW="$(CGO_LDFLAGS_ALLOW)" $(GO) test -v -tags "$(TAG_SQLITE3)" $(DEBUG) ./...
-	cd test && ./main.sh
+	@if [ "$$(id -u)" = "0" ]; then \
+		cd test && ./main.sh; \
+	else \
+		echo "Skipping test/main.sh (requires root)"; \
+	fi
 
 .PHONY: static-analysis
 # doc: Run static analysis

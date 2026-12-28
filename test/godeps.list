@@ -1,5 +1,6 @@
 github.com/apex/log
 github.com/gorilla/websocket
+github.com/kballard/go-shellquote
 github.com/klauspost/pgzip
 github.com/lxc/incus/v7/client
 github.com/lxc/incus/v7/shared/api
@@ -29,5 +30,6 @@ github.com/zitadel/oidc/v3/pkg/client/rp
 github.com/zitadel/oidc/v3/pkg/http
 github.com/zitadel/oidc/v3/pkg/oidc
 golang.org/x/crypto/ssh
+golang.org/x/crypto/ssh/agent
 golang.org/x/oauth2
 go.yaml.in/yaml/v4

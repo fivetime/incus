@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -779,12 +780,13 @@ func (m *Monitor) GetIOThreads() ([]string, error) {
 	return ids, nil
 }
 
-// GetMemorySizeBytes returns the current size of the base memory in bytes.
+// GetMemorySizeBytes returns the current size of the memory in bytes (base and hotplugged, ignoring the balloon).
 func (m *Monitor) GetMemorySizeBytes() (int64, error) {
 	// Prepare the response.
 	var resp struct {
 		Return struct {
-			BaseMemory int64 `json:"base-memory"`
+			BaseMemory    int64 `json:"base-memory"`
+			PluggedMemory int64 `json:"plugged-memory"`
 		} `json:"return"`
 	}
 
@@ -793,7 +795,7 @@ func (m *Monitor) GetMemorySizeBytes() (int64, error) {
 		return -1, err
 	}
 
-	return resp.Return.BaseMemory, nil
+	return resp.Return.BaseMemory + resp.Return.PluggedMemory, nil
 }
 
 // GetMemoryBalloonSizeBytes returns effective size of the memory in bytes (considering the current balloon size).
@@ -1479,6 +1481,19 @@ func (m *Monitor) ChangeBackingFile(deviceNodeName string, imageNodeName string,
 	return nil
 }
 
+// BlockSetWriteThreshold has QEMU send a single event once a write goes past the given offset of a node.
+func (m *Monitor) BlockSetWriteThreshold(nodeName string, threshold int64) error {
+	var args struct {
+		NodeName  string `json:"node-name"`
+		Threshold int64  `json:"write-threshold"`
+	}
+
+	args.NodeName = nodeName
+	args.Threshold = threshold
+
+	return m.Run("block-set-write-threshold", args, nil)
+}
+
 // BlockDevSnapshot creates a snapshot of a device using the specified snapshot device.
 func (m *Monitor) BlockDevSnapshot(deviceNodeName string, snapshotNodeName string) error {
 	var args struct {
@@ -1758,6 +1773,10 @@ func (m *Monitor) blockJobDismiss(jobID string) error {
 func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool) (bool, error) {
 	queryDeadline := time.Now().Add(2 * time.Minute)
 
+	// Job events cut the wait short, polling covers any missed one.
+	chEvent, cancel := m.listenForEvent(EventJobStatusChange)
+	defer cancel()
+
 	// Poll quickly at first, as most jobs settle within milliseconds, then back off to once a second.
 	interval := 10 * time.Millisecond
 
@@ -1820,13 +1839,30 @@ func (m *Monitor) blockJobWait(jobID string, waitReady bool, exitOnNotFound bool
 			return true, nil
 		}
 
-		time.Sleep(interval)
+		timer := time.NewTimer(interval)
+
+		for waiting := true; waiting; {
+			select {
+			case data := <-chEvent:
+				status, ok := data["status"].(string)
+				if ok && data["id"] == jobID && slices.Contains([]string{"ready", "concluded", "null"}, status) {
+					waiting = false
+				}
+
+			case <-timer.C:
+				waiting = false
+			}
+		}
+
+		timer.Stop()
+
 		interval = min(interval*2, time.Second)
 	}
 }
 
 // BlockCommit merges a snapshot device back into its parent device.
-func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) error {
+// With pause set, a running guest is paused for the final step so the job doesn't have to chase its writes.
+func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string, pause bool) error {
 	var args struct {
 		Device      string `json:"device"`
 		JobID       string `json:"job-id"`
@@ -1857,14 +1893,30 @@ func (m *Monitor) BlockCommit(deviceNodeName string, top string, base string) er
 		return err
 	}
 
-	if !concluded {
-		err = m.BlockJobComplete(args.JobID)
-		if err != nil {
-			return err
+	if concluded {
+		return nil
+	}
+
+	paused := false
+	if pause {
+		status, err := m.Status()
+		if err == nil && status == "running" {
+			// Resume even on failure, as a timed out pause can still take effect.
+			_ = m.Pause()
+			paused = true
 		}
 	}
 
-	return nil
+	err = m.BlockJobComplete(args.JobID)
+
+	if paused {
+		errStart := m.Start()
+		if err == nil {
+			err = errStart
+		}
+	}
+
+	return err
 }
 
 // BlockDevMirror mirrors the top device to the target device.

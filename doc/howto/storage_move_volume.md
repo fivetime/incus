@@ -45,6 +45,7 @@ To copy or move a custom storage volume from one cluster member to another, add 
 ## Copy or move between projects
 
 Add the `--target-project` to copy or move a custom storage volume to a different project.
+Before you can move a custom storage volume to a different project, it must be detached from all instances and profiles that use it.
 
 ## Copy or move between Incus servers
 
@@ -63,6 +64,8 @@ You can add the `--mode` flag to choose a transfer mode, depending on your netwo
 
 `relay`
 : Pull the storage volume from the source server to the local client, and then push it to the target server.
+
+In a restricted project, `pull` and `push` mode are only allowed if the server they connect to is listed in {config:option}`project-restricted:restricted.migrations.servers`.
 
 (storage-move-instance)=
 ## Move instance storage volumes to another pool

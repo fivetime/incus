@@ -234,7 +234,7 @@ func (o *oidcClient) do(req *http.Request) (*http.Response, error) {
 
 // dial function executes a websocket request and handles OIDC authentication and refresh.
 func (o *oidcClient) dial(dialer websocket.Dialer, uri string, req *http.Request) (*websocket.Conn, *http.Response, error) {
-	conn, resp, err := dialer.Dial(uri, req.Header)
+	conn, resp, err := dialer.DialContext(req.Context(), uri, req.Header)
 	if err != nil && resp == nil {
 		return nil, nil, err
 	}
@@ -271,7 +271,7 @@ func (o *oidcClient) dial(dialer websocket.Dialer, uri string, req *http.Request
 	// Set the new tokens in the header.
 	o.setAuthHeaders(req.Header)
 
-	return dialer.Dial(uri, req.Header)
+	return dialer.DialContext(req.Context(), uri, req.Header)
 }
 
 // getProvider initializes a new OpenID Connect Relying Party for a given issuer and clientID.
@@ -385,7 +385,15 @@ func (o *oidcClient) authenticate(issuer string, clientID string, audience strin
 		verificationURI = resp.VerificationURI
 	}
 
-	u, _ := url.Parse(verificationURI)
+	// The URI comes from the remote side, only ever hand a web page to the browser.
+	u, err := url.Parse(verificationURI)
+	if err != nil {
+		return fmt.Errorf("Invalid OIDC verification URI: %w", err)
+	}
+
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("Invalid OIDC verification URI %q", verificationURI)
+	}
 
 	fmt.Printf("URL: %s\n", u.String())
 	fmt.Printf("Code: %s\n\n", resp.UserCode)

@@ -29,6 +29,7 @@ defaults:
   console_spice_command: ""
   no_color: false
   webui_path: ""
+  key_helper: ""
 ```
 
 ## `remotes`
@@ -60,6 +61,9 @@ The protocol the CLI will use to communicate with the remote. This defines if th
 ### `credentials_helper`
 Defines a helper command that will handle OCI service authentication.
 
+### `key_agent`
+Whether the client authenticates with a {ref}`key held by the SSH agent <authentication-ssh-agent>` rather than with a local client key. It's set by `incus remote add --agent`.
+
 ### `public`
 Defines if the remote is an image-only server (public).
 
@@ -89,3 +93,7 @@ Disables CLI colors.
 
 ### `webui_path`
 Path to a local copy of the web UI for [`incus webui`](incus_webui.md) to serve instead of the one offered by the server. It is overridden by the `--path` flag and the `INCUS_UI` environment variable.
+
+### `key_helper`
+Defines a helper command that prints the password of an encrypted client key.
+The key path and remote name are passed through the `INCUS_KEY_PATH` and `INCUS_KEY_REMOTE` environment variables, see {ref}`authentication-encrypted-keys`.

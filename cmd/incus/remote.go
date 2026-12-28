@@ -38,6 +38,7 @@ import (
 	"github.com/lxc/incus/v7/shared/logger"
 	localtls "github.com/lxc/incus/v7/shared/tls"
 	"github.com/lxc/incus/v7/shared/util"
+	"github.com/lxc/incus/v7/shared/validate"
 )
 
 type cmdRemote struct {
@@ -127,6 +128,7 @@ type cmdRemoteAdd struct {
 	flagTLSCert    string
 	flagTLSKey     string
 	flagTLSP12     string
+	flagAgent      bool
 }
 
 var cmdRemoteAddUsage = u.Usage{u.NewName(u.Remote).Optional(), u.Either(u.Placeholder(i18n.G("IP/FQDN/URL")).List(1), u.Placeholder(i18n.G("token")))}
@@ -162,6 +164,7 @@ The remote name can be ignored if a single target is provided.
 	cli.AddStringFlag(cmd.Flags(), &c.flagTLSCert, "tls-cert", "", "", i18n.G("Remote-specific TLS client certificate (PEM)"))
 	cli.AddStringFlag(cmd.Flags(), &c.flagTLSKey, "tls-key", "", "", i18n.G("Remote-specific TLS client key (PEM or encrypted OpenSSH)"))
 	cli.AddStringFlag(cmd.Flags(), &c.flagTLSP12, "tls-p12", "", "", i18n.G("Remote-specific TLS client keypair (PKCS#12)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAgent, "agent", i18n.G("Authenticate with a key held by the SSH agent"))
 
 	return cmd
 }
@@ -265,7 +268,7 @@ func (c *cmdRemoteAdd) setupClientCertificate(server string) error {
 	}
 
 	// Validate the keypair.
-	tlsKeyPEM, err := conf.DecryptClientKey(keyPEM, c.flagTLSKey)
+	tlsKeyPEM, err := conf.DecryptRemoteClientKey(keyPEM, c.flagTLSKey, server)
 	if err != nil {
 		return err
 	}
@@ -276,27 +279,20 @@ func (c *cmdRemoteAdd) setupClientCertificate(server string) error {
 	}
 
 	var caPEM []byte
-	caPath := conf.ConfigPath("clientcerts", server+".ca")
-	if util.PathExists(caPath) {
-		caPEM, err = os.ReadFile(caPath)
+	if conf.HasFile(config.ClientCertFile(server, "ca")) {
+		caPEM, err = conf.ReadFile(config.ClientCertFile(server, "ca"))
 		if err != nil {
 			return err
 		}
 	}
 
 	// Record the keypair.
-	dnam := conf.ConfigPath("clientcerts")
-	err = os.MkdirAll(dnam, 0o750)
-	if err != nil {
-		return errors.New(i18n.G("Could not create client cert dir"))
-	}
-
-	err = os.WriteFile(conf.ConfigPath("clientcerts", fmt.Sprintf("%s.crt", server)), certPEM, 0o644)
+	err = conf.WriteFile(config.ClientCertFile(server, "crt"), certPEM, 0o644)
 	if err != nil {
 		return err
 	}
 
-	err = os.WriteFile(conf.ConfigPath("clientcerts", fmt.Sprintf("%s.key", server)), keyPEM, 0o600)
+	err = conf.WriteFile(config.ClientCertFile(server, "key"), keyPEM, 0o600)
 	if err != nil {
 		return err
 	}
@@ -313,15 +309,31 @@ func (c *cmdRemoteAdd) setupClientCertificate(server string) error {
 	return nil
 }
 
-func (c *cmdRemoteAdd) runToken(server string, token string, rawToken *api.CertificateAddToken) error {
+// ensureClientCertificate generates the client certificate if there isn't one yet.
+func (c *cmdRemoteAdd) ensureClientCertificate(server string) error {
 	conf := c.global.conf
 
-	if !conf.HasRemoteClientCertificate(server) && !conf.HasClientCertificate() {
-		fmt.Fprint(os.Stderr, i18n.G("Generating a client certificate. This may take a minute...")+"\n")
-		err := conf.GenerateClientCertificate()
-		if err != nil {
-			return err
+	if c.flagAgent {
+		if conf.HasFile(config.ClientCertFile(server, "crt")) || conf.HasSSHAgentCertificate() {
+			return nil
 		}
+
+		return conf.GenerateSSHAgentCertificate("")
+	}
+
+	if conf.HasRemoteClientCertificate(server) || conf.HasClientCertificate() {
+		return nil
+	}
+
+	fmt.Fprint(os.Stderr, i18n.G("Generating a client certificate. This may take a minute...")+"\n")
+
+	return conf.GenerateClientCertificate()
+}
+
+func (c *cmdRemoteAdd) runToken(server string, token string, rawToken *api.CertificateAddToken) error {
+	err := c.ensureClientCertificate(server)
+	if err != nil {
+		return err
 	}
 
 	addrs := make([]string, len(rawToken.Addresses))
@@ -329,7 +341,7 @@ func (c *cmdRemoteAdd) runToken(server string, token string, rawToken *api.Certi
 		addrs[i] = fmt.Sprintf("https://%s", addr)
 	}
 
-	err := c.addRemoteFromToken(addrs, server, token, rawToken.Fingerprint)
+	err = c.addRemoteFromToken(addrs, server, token, rawToken.Fingerprint)
 	if err == nil {
 		return nil
 	}
@@ -373,50 +385,39 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addrs []string, server string, token s
 
 	conf.Remotes[server] = remote
 
-	_, err = conf.GetInstanceServer(server)
+	// Check if the server is trusted without pinning its certificate.
+	certf := conf.ServerCertPath(server)
+	_ = conf.RemoveFile(config.ServerCertFile(server))
+
+	_, caErr := conf.GetInstanceServer(server)
+
+	// Always check the server certificate against the token.
+	var errs []error
+	var addr string
+	for _, addr = range addrs {
+		certificate, err = localtls.GetRemoteCertificate(addr, c.global.conf.UserAgent)
+		if err == nil {
+			break
+		}
+
+		errs = append(errs, err)
+	}
+
+	if certificate == nil {
+		return api.StatusErrorf(http.StatusServiceUnavailable, i18n.G("Unavailable remote server")+": %v", errors.Join(errs...))
+	}
+
+	certDigest := localtls.CertFingerprint(certificate)
+	if fingerprint != certDigest {
+		return fmt.Errorf(i18n.G("Certificate fingerprint mismatch between certificate token and server %q"), addr)
+	}
+
+	// Pin the certificate so the token can only be sent to that server.
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
+
+	err = conf.WriteFile(config.ServerCertFile(server), certPEM, 0o644)
 	if err != nil {
-		var errs []error
-		var addr string
-		for _, addr = range addrs {
-			certificate, err = localtls.GetRemoteCertificate(addr, c.global.conf.UserAgent)
-			if err == nil {
-				break
-			}
-
-			errs = append(errs, err)
-		}
-
-		if len(errs) > 0 {
-			return api.StatusErrorf(http.StatusServiceUnavailable, i18n.G("Unavailable remote server")+": %v", errors.Join(errs...))
-		}
-
-		certDigest := localtls.CertFingerprint(certificate)
-		if fingerprint != certDigest {
-			return fmt.Errorf(i18n.G("Certificate fingerprint mismatch between certificate token and server %q"), addr)
-		}
-
-		dnam := conf.ConfigPath("servercerts")
-		err := os.MkdirAll(dnam, 0o750)
-		if err != nil {
-			return errors.New(i18n.G("Could not create server cert dir"))
-		}
-
-		certf := conf.ServerCertPath(server)
-
-		certOut, err := os.Create(certf)
-		if err != nil {
-			return fmt.Errorf(i18n.G("Failed to create %q: %w"), certf, err)
-		}
-
-		err = pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
-		if err != nil {
-			return fmt.Errorf(i18n.G("Failed to write server cert file %q: %w"), certf, err)
-		}
-
-		err = certOut.Close()
-		if err != nil {
-			return fmt.Errorf(i18n.G("Failed to close server cert file %q: %w"), certf, err)
-		}
+		return fmt.Errorf(i18n.G("Failed to write server cert file %q: %w"), certf, err)
 	}
 
 	d, err := conf.GetInstanceServer(server)
@@ -431,6 +432,11 @@ func (c *cmdRemoteAdd) addRemoteFromToken(addrs []string, server string, token s
 	err = d.CreateCertificate(req)
 	if err != nil {
 		return fmt.Errorf(i18n.G("Failed to create certificate: %w"), err)
+	}
+
+	// Don't keep the pin for a server that's trusted without it.
+	if caErr == nil {
+		_ = os.Remove(certf)
 	}
 
 	// Handle project.
@@ -538,8 +544,9 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) (err error) {
 		return errors.New(i18n.G("Remote names may not contain colons"))
 	}
 
-	if strings.Contains(server, "=") {
-		return errors.New(i18n.G("Remote names may not contain equal signs"))
+	err = validate.IsRemoteName(server)
+	if err != nil {
+		return err
 	}
 
 	// Check for existing remote
@@ -575,10 +582,26 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) (err error) {
 		// Remove the recorded keypair if adding the remote fails.
 		defer func() {
 			if err != nil {
-				_ = os.Remove(conf.ConfigPath("clientcerts", fmt.Sprintf("%s.crt", server)))
-				_ = os.Remove(conf.ConfigPath("clientcerts", fmt.Sprintf("%s.key", server)))
+				_ = conf.RemoveFile(config.ClientCertFile(server, "crt"))
+				_ = conf.RemoveFile(config.ClientCertFile(server, "key"))
 			}
 		}()
+	}
+
+	// Handle SSH agent backed keys.
+	if c.flagAgent {
+		if c.flagTLSP12 != "" || c.flagTLSCert != "" {
+			return errors.New(i18n.G("--agent can't be used with a TLS client keypair"))
+		}
+
+		if c.flagProtocol != "incus" || c.flagPublic || (c.flagAuthType != "" && c.flagAuthType != api.AuthenticationMethodTLS) {
+			return errors.New(i18n.G("--agent can only be used with TLS authentication"))
+		}
+
+		c.flagAuthType = api.AuthenticationMethodTLS
+
+		remote.KeyAgent = true
+		conf.Remotes[server] = remote
 	}
 
 	rawToken, err := localtls.CertificateTokenDecode(target)
@@ -632,12 +655,9 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) (err error) {
 	// If the remote is made of private HTTPS servers, then we need to ensure we have a client
 	// certificate before adding the remote server.
 	if allHTTPS && !c.flagPublic && (c.flagAuthType == api.AuthenticationMethodTLS || c.flagAuthType == "") {
-		if !conf.HasRemoteClientCertificate(server) && !conf.HasClientCertificate() {
-			fmt.Fprint(os.Stderr, i18n.G("Generating a client certificate. This may take a minute...")+"\n")
-			err = c.global.conf.GenerateClientCertificate()
-			if err != nil {
-				return err
-			}
+		err = c.ensureClientCertificate(server)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -721,26 +741,12 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) (err error) {
 			}
 		}
 
-		dnam := conf.ConfigPath("servercerts")
-		err := os.MkdirAll(dnam, 0o750)
-		if err != nil {
-			return errors.New(i18n.G("Could not create server cert dir"))
-		}
-
 		certf := conf.ServerCertPath(server)
-		certOut, err := os.Create(certf)
-		if err != nil {
-			return err
-		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
 
-		err = pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: certificate.Raw})
+		err := conf.WriteFile(config.ServerCertFile(server), certPEM, 0o644)
 		if err != nil {
 			return fmt.Errorf(i18n.G("Could not write server cert file %q: %w"), certf, err)
-		}
-
-		err = certOut.Close()
-		if err != nil {
-			return fmt.Errorf(i18n.G("Could not close server cert file %q: %w"), certf, err)
 		}
 
 		// Setup a new connection, this time with the remote certificate
@@ -821,7 +827,15 @@ func (c *cmdRemoteAdd) run(cmd *cobra.Command, args []string) (err error) {
 		if c.flagAuthType == api.AuthenticationMethodTLS {
 			// Explain why a trust token is needed when in verbose mode.
 			if c.global.flagLogVerbose {
-				tlsCert, _, _, certErr := conf.GetClientCertificate(server)
+				var tlsCert string
+				var certErr error
+
+				if c.flagAgent {
+					tlsCert, _, _, certErr = conf.GetSSHAgentCertificate(server)
+				} else {
+					tlsCert, _, _, certErr = conf.GetClientCertificate(server)
+				}
+
 				if certErr == nil && tlsCert != "" {
 					fingerprint, fpErr := localtls.CertFingerprintStr(tlsCert)
 					if fpErr == nil {
@@ -1060,7 +1074,9 @@ type cmdRemoteGetClientCertificate struct {
 	global *cmdGlobal
 	remote *cmdRemote
 
-	flagFormat string
+	flagFormat   string
+	flagAgent    bool
+	flagAgentKey string
 }
 
 var cmdRemoteGetClientCertificateUsage = u.Usage{u.Target(u.File).Optional()}
@@ -1072,6 +1088,8 @@ func (c *cmdRemoteGetClientCertificate) command() *cobra.Command {
 	cmd.RunE = c.run
 
 	cli.AddStringFlag(cmd.Flags(), &c.flagFormat, "format|f", "pem", "", i18n.G("Format (pem|pfx)"))
+	cli.AddBoolFlag(cmd.Flags(), &c.flagAgent, "agent", i18n.G("Use the certificate of the key held by the SSH agent"))
+	cli.AddStringFlag(cmd.Flags(), &c.flagAgentKey, "agent-key", "", "", i18n.G("Fingerprint or comment of the SSH agent key to use"))
 
 	return cmd
 }
@@ -1094,22 +1112,47 @@ func (c *cmdRemoteGetClientCertificate) run(cmd *cobra.Command, args []string) e
 		return errors.New("PFX export requires a filename")
 	}
 
-	// Check if we need to generate a new certificate.
-	if !conf.HasClientCertificate() {
-		if !c.global.flagQuiet {
-			fmt.Fprint(os.Stderr, i18n.G("Generating a client certificate. This may take a minute...")+"\n")
+	var tlsClientCert string
+	var tlsClientKey string
+
+	if c.flagAgent || c.flagAgentKey != "" {
+		if c.flagFormat == "pfx" {
+			return errors.New(i18n.G("PFX export isn't possible for SSH agent keys"))
 		}
 
-		err = conf.GenerateClientCertificate()
+		// Check if we need to generate a new certificate.
+		if !conf.HasSSHAgentCertificate() {
+			err = conf.GenerateSSHAgentCertificate(c.flagAgentKey)
+			if err != nil {
+				return err
+			}
+		} else if c.flagAgentKey != "" {
+			return fmt.Errorf(i18n.G("A certificate already exists for an SSH agent key, remove %s to use another key"), conf.ConfigPath("agent.crt"))
+		}
+
+		// Read the certificate.
+		tlsClientCert, _, _, err = conf.GetSSHAgentCertificate("")
 		if err != nil {
-			return err
+			return fmt.Errorf(i18n.G("Failed to get certificate: %w"), err)
 		}
-	}
+	} else {
+		// Check if we need to generate a new certificate.
+		if !conf.HasClientCertificate() {
+			if !c.global.flagQuiet {
+				fmt.Fprint(os.Stderr, i18n.G("Generating a client certificate. This may take a minute...")+"\n")
+			}
 
-	// Read the certificate.
-	tlsClientCert, tlsClientKey, _, err := conf.GetClientCertificate(conf.DefaultRemote)
-	if err != nil {
-		return fmt.Errorf("Failed to get certificate: %w", err)
+			err = conf.GenerateClientCertificate()
+			if err != nil {
+				return err
+			}
+		}
+
+		// Read the certificate.
+		tlsClientCert, tlsClientKey, _, err = conf.GetClientCertificate(conf.DefaultRemote)
+		if err != nil {
+			return fmt.Errorf(i18n.G("Failed to get certificate: %w"), err)
+		}
 	}
 
 	if hasTargetFile {
@@ -1475,8 +1518,9 @@ func (c *cmdRemoteRename) run(cmd *cobra.Command, args []string) error {
 	newRemoteName := parsed[1].String
 
 	// Validate the new remote name.
-	if strings.Contains(newRemoteName, ":") || strings.Contains(newRemoteName, "=") {
-		return errors.New(i18n.G("Remote names may not contain colons or equal signs"))
+	err = validate.IsRemoteName(newRemoteName)
+	if err != nil {
+		return err
 	}
 
 	// Rename the remote
@@ -1495,29 +1539,23 @@ func (c *cmdRemoteRename) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Rename the certificate file
-	oldPath := conf.ServerCertPath(remoteName)
-	newPath := conf.ServerCertPath(newRemoteName)
-	if util.PathExists(oldPath) {
-		if conf.Remotes[remoteName].Global {
-			err := conf.CopyGlobalCert(remoteName, newRemoteName)
-			if err != nil {
-				return err
-			}
-		} else {
-			err := os.Rename(oldPath, newPath)
-			if err != nil {
-				return err
-			}
+	if conf.Remotes[remoteName].Global {
+		err := conf.CopyGlobalCert(remoteName, newRemoteName)
+		if err != nil {
+			return err
+		}
+	} else if conf.HasFile(config.ServerCertFile(remoteName)) {
+		err := conf.RenameFile(config.ServerCertFile(remoteName), config.ServerCertFile(newRemoteName))
+		if err != nil {
+			return err
 		}
 	}
 
 	// Rename the client certificate files.
 	if !conf.Remotes[remoteName].Global {
 		for _, ext := range []string{"crt", "key", "ca"} {
-			oldCertPath := conf.ConfigPath("clientcerts", fmt.Sprintf("%s.%s", remoteName, ext))
-			newCertPath := conf.ConfigPath("clientcerts", fmt.Sprintf("%s.%s", newRemoteName, ext))
-			if util.PathExists(oldCertPath) {
-				err := os.Rename(oldCertPath, newCertPath)
+			if conf.HasFile(config.ClientCertFile(remoteName, ext)) {
+				err := conf.RenameFile(config.ClientCertFile(remoteName, ext), config.ClientCertFile(newRemoteName, ext))
 				if err != nil {
 					return err
 				}
@@ -1526,20 +1564,16 @@ func (c *cmdRemoteRename) run(cmd *cobra.Command, args []string) error {
 	}
 
 	// Rename the OIDC token file.
-	oldOIDCPath := conf.OIDCTokenPath(remoteName)
-	newOIDCPath := conf.OIDCTokenPath(newRemoteName)
-	if util.PathExists(oldOIDCPath) {
-		err := os.Rename(oldOIDCPath, newOIDCPath)
+	if conf.HasFile(config.OIDCTokenFile(remoteName)) {
+		err := conf.RenameFile(config.OIDCTokenFile(remoteName), config.OIDCTokenFile(newRemoteName))
 		if err != nil {
 			return err
 		}
 	}
 
 	// Rename the cookie jar.
-	oldCookiesPath := conf.CookiesPath(remoteName)
-	newCookiesPath := conf.CookiesPath(newRemoteName)
-	if util.PathExists(oldCookiesPath) {
-		err := os.Rename(oldCookiesPath, newCookiesPath)
+	if conf.HasFile(config.CookiesFile(remoteName)) {
+		err := conf.RenameFile(config.CookiesFile(remoteName), config.CookiesFile(newRemoteName))
 		if err != nil {
 			return err
 		}
@@ -1613,12 +1647,12 @@ func (c *cmdRemoteRemove) run(cmd *cobra.Command, args []string) error {
 
 	delete(conf.Remotes, remoteName)
 
-	_ = os.Remove(conf.ServerCertPath(remoteName))
-	_ = os.Remove(conf.CookiesPath(remoteName))
-	_ = os.Remove(conf.OIDCTokenPath(remoteName))
+	_ = conf.RemoveFile(config.ServerCertFile(remoteName))
+	_ = conf.RemoveFile(config.CookiesFile(remoteName))
+	_ = conf.RemoveFile(config.OIDCTokenFile(remoteName))
 
 	for _, ext := range []string{"crt", "key", "ca"} {
-		_ = os.Remove(conf.ConfigPath("clientcerts", fmt.Sprintf("%s.%s", remoteName, ext)))
+		_ = conf.RemoveFile(config.ClientCertFile(remoteName, ext))
 	}
 
 	return conf.SaveConfig(c.global.confPath)

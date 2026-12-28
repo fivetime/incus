@@ -31,6 +31,9 @@ All communications must use perfect forward secrecy, and ciphers must be limited
 Any generated key should be at least 4096 bit RSA, preferably 384 bit ECDSA.
 When using signatures, only SHA-2 signatures should be trusted.
 
+ML-DSA certificates are also supported when Incus is built with Go 1.27 or later.
+Their private key must be stored in the seed-only format, which OpenSSL produces with `-provparam ml-dsa.output_formats=seed-only`.
+
 Since we control both client and server, there is no reason to support
 any backward compatibility to broken protocol or ciphers.
 
@@ -92,10 +95,13 @@ To do so, copy the client certificate to the server and register it using [`incu
 Instead of adding every client certificate, you can add a CA certificate to the trust store.
 Any client certificate issued by that CA is then trusted as if the CA entry itself had been presented: the client is identified by the fingerprint of the CA entry and inherits its type, restrictions and projects.
 The client must present any intermediate certificate between its own certificate and the trusted CA, and its certificate must allow the `clientAuth` extended key usage if it specifies any.
+At most five intermediate certificates are accepted and only the first one presented for a given subject is considered.
 
 This makes it possible to use short-lived client certificates issued by an internal PKI without updating the trust store on every renewal.
 Revocation lists aren't consulted for such certificates, so remove the CA entry from the trust store to revoke all the certificates it issued.
 Certificates that are directly present in the trust store always take precedence over a matching CA entry.
+If a client certificate leads to more than one CA entry (for example, an issuing CA and the root CA above it), the entry closest to the client certificate applies.
+For that reason, a restricted client can't replace or remove its own trust store entry when a trusted CA may have issued its certificate, as that certificate would then be trusted through the CA entry.
 
 (authentication-token)=
 #### Adding client certificates using tokens
@@ -146,11 +152,13 @@ In that mode, only client certificates issued by the CA can be added to the trus
 Alternatively, you can set {config:option}`server-core:core.trust_ca_certificates` to `true` to have the server automatically trust any valid client certificate issued by the CA.
 Such certificates don't need to be added to the trust store and get full access to the server, unless they are added to the trust store as restricted certificates.
 Certificates listed in a `ca.crl` file placed in the server's configuration directory are rejected.
+If that revocation list is outside of its validity period, all certificates relying on the CA are rejected until it is replaced.
 
 ```{caution}
 Only enable `core.trust_ca_certificates` with a CA dedicated to Incus, as anyone holding a certificate issued by that CA can then administer the server.
 ```
 
+(authentication-encrypted-keys)=
 ### Encrypting local keys
 
 To generate a new client certificate with an encrypted private key, use:
@@ -183,8 +191,57 @@ Unless you enable [`keepalive` mode](remote-keepalive), then every single call t
     └──────┴───────┴──────┴──────┴──────┴───────────┘
 ```
 
+To avoid the prompt, set `key_helper` in the `defaults` section of the {ref}`client configuration <client-config>` to a command that prints the password, for example one querying a password manager:
+
+```yaml
+defaults:
+  key_helper: secret-tool lookup incus client
+```
+
+The helper is also used when no terminal is available.
+
+The path of the key is passed to the helper through the `INCUS_KEY_PATH` environment variable and the name of the remote through `INCUS_KEY_REMOTE`.
+This allows for a single helper to handle {ref}`remote-specific keys <remote-client-certificate>` using different passwords.
+
 ```{note}
 While the `incus` command line supports encrypted keys, tools such as [Ansible's connection plugin](https://docs.ansible.com/ansible/latest/collections/community/general/incus_connection.html) do not.
+```
+
+(authentication-ssh-agent)=
+### Using a key held by the SSH agent
+
+Rather than a key file, a remote can use a key held by the SSH agent, including one stored on a hardware token such as a smart card.
+The private key then never reaches the Incus client and any PIN or touch confirmation is handled by the agent.
+
+The agent is located through the `SSH_AUTH_SOCK` environment variable and must be running whenever the remote is used.
+
+To get the client certificate for the agent key, use:
+
+```sh
+incus remote get-client-certificate --agent
+```
+
+The certificate is generated on first use, signed by the agent key and stored as `agent.crt` in the client configuration directory.
+It can then be added to the trust store of the servers, see {ref}`authentication-add-certs`.
+
+If the agent holds more than one usable key, select it with `--agent-key`, passing either its SHA256 fingerprint or its comment as shown by `ssh-add -l`.
+
+To add a remote authenticating with the agent key, use:
+
+```sh
+incus remote add <remote> <address> --agent
+```
+
+A trust token can be used in the same way as with a regular client certificate.
+
+All remotes added with `--agent` share the same certificate.
+To use another key or certificate for a specific remote, place the certificate matching that key in `clientcerts/<remote>.crt` in the client configuration directory.
+
+Only Ed25519 and ECDSA keys are supported.
+RSA keys can't be used as the agent can't produce the signatures required by TLS 1.3, and neither can FIDO security keys (`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`) as their signatures aren't valid for TLS.
+
+```{note}
+`incus remote get-client-token` and `incus remote get-client-certificate --format pfx` need direct access to the private key and so can't be used with agent keys.
 ```
 
 (authentication-openid)=

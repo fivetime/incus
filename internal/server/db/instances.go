@@ -239,12 +239,13 @@ func (c *ClusterTx) GetInstancesByMemberAddress(ctx context.Context, offlineThre
 	return memberAddressInstances, nil
 }
 
-// GetNICConflictCandidateIDs returns the IDs of instances on the given member that may conflict with a NIC
-// using the supplied instance name, MAC address or static addresses, either directly or through a profile.
+// GetNICConflictCandidateIDs returns the IDs of instances on the given member (or on all members if empty) that may
+// conflict with a NIC using the supplied instance name, MAC address or static addresses, either directly, through a
+// profile or as assigned address.
 // The supplied values must be lower case.
 func (c *ClusterTx) GetNICConflictCandidateIDs(ctx context.Context, member string, name string, hwaddr string, addresses []string) ([]int, error) {
 	conditions := []string{}
-	args := []any{member}
+	args := []any{}
 
 	if name != "" {
 		conditions = append(conditions, "lower(instances.name) = lower(?)")
@@ -254,6 +255,13 @@ func (c *ClusterTx) GetNICConflictCandidateIDs(ctx context.Context, member strin
 	if hwaddr != "" {
 		conditions = append(conditions, "EXISTS (SELECT 1 FROM instances_config WHERE instances_config.instance_id = instances.id AND instances_config.key LIKE 'volatile.%.hwaddr' AND lower(instances_config.value) = ?)")
 		args = append(args, hwaddr)
+	}
+
+	if len(addresses) > 0 {
+		conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM instances_config WHERE instances_config.instance_id = instances.id AND (instances_config.key LIKE 'volatile.%%.ipv4.address' OR instances_config.key LIKE 'volatile.%%.ipv6.address') AND lower(instances_config.value) IN %s)", query.Params(len(addresses))))
+		for _, address := range addresses {
+			args = append(args, address)
+		}
 	}
 
 	deviceCondition := func(table string) (string, []any) {
@@ -292,7 +300,11 @@ func (c *ClusterTx) GetNICConflictCandidateIDs(ctx context.Context, member strin
 		return nil, nil
 	}
 
-	stmt := "SELECT instances.id FROM instances JOIN nodes ON nodes.id = instances.node_id WHERE nodes.name = ? AND (" + strings.Join(conditions, " OR ") + ")"
+	stmt := "SELECT instances.id FROM instances JOIN nodes ON nodes.id = instances.node_id WHERE (" + strings.Join(conditions, " OR ") + ")"
+	if member != "" {
+		stmt += " AND nodes.name = ?"
+		args = append(args, member)
+	}
 
 	return query.SelectIntegers(ctx, c.tx, stmt, args...)
 }
@@ -859,27 +871,34 @@ func (c *ClusterTx) GetInstanceSnapshotsWithName(ctx context.Context, project st
 	return instances, nil
 }
 
-// GetLocalInstanceWithVsockID returns all available instances with the given config key and value.
-func (c *ClusterTx) GetLocalInstanceWithVsockID(ctx context.Context, vsockID int) (*cluster.Instance, error) {
+// GetLocalInstancesWithVsockID returns all local VMs that used the given vsock ID as of last start.
+func (c *ClusterTx) GetLocalInstancesWithVsockID(ctx context.Context, vsockID int) ([]cluster.Instance, error) {
 	q := `
 SELECT instances.id, projects.name AS project, instances.name, nodes.name AS node, instances.type, instances.architecture, instances.ephemeral, instances.creation_date, instances.stateful, instances.last_use_date, coalesce(instances.description, ''), instances.expiry_date
   FROM instances JOIN projects ON instances.project_id = projects.id JOIN nodes ON instances.node_id = nodes.id JOIN instances_config ON instances.id = instances_config.instance_id
-  WHERE instances.node_id = ? AND instances.type = ? AND instances_config.key = "volatile.vsock_id" AND instances_config.value = ? LIMIT 1
+  WHERE instances.node_id = ? AND instances.type = ? AND instances_config.key = "volatile.vsock_id" AND instances_config.value = ?
+  ORDER BY instances.id
   `
 
-	inargs := []any{c.nodeID, instancetype.VM, vsockID}
-	inst := cluster.Instance{}
+	instances := []cluster.Instance{}
 
-	err := c.tx.QueryRowContext(ctx, q, inargs...).Scan(&inst.ID, &inst.Project, &inst.Name, &inst.Node, &inst.Type, &inst.Architecture, &inst.Ephemeral, &inst.CreationDate, &inst.Stateful, &inst.LastUseDate, &inst.Description, &inst.ExpiryDate)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, api.StatusErrorf(http.StatusNotFound, "Instance not found")
+	err := query.Scan(ctx, c.tx, q, func(scan func(dest ...any) error) error {
+		inst := cluster.Instance{}
+
+		err := scan(&inst.ID, &inst.Project, &inst.Name, &inst.Node, &inst.Type, &inst.Architecture, &inst.Ephemeral, &inst.CreationDate, &inst.Stateful, &inst.LastUseDate, &inst.Description, &inst.ExpiryDate)
+		if err != nil {
+			return err
 		}
 
+		instances = append(instances, inst)
+
+		return nil
+	}, c.nodeID, instancetype.VM, vsockID)
+	if err != nil {
 		return nil, err
 	}
 
-	return &inst, nil
+	return instances, nil
 }
 
 // GetInstanceWithUUID returns the project and name of the instance with the given volatile.uuid.
@@ -1084,8 +1103,11 @@ ORDER BY instances_snapshots.creation_date, instances_snapshots.id
 
 		fields := strings.SplitN(pattern, "%d", 2)
 
+		// Only the "%d" is a placeholder, the rest of the pattern is literal.
+		format := strings.ReplaceAll(fields[0], "%", "%%") + "%d" + strings.ReplaceAll(fields[1], "%", "%%")
+
 		var num int
-		count, err := fmt.Sscanf(snapOnlyName, fmt.Sprintf("%s%%d%s", fields[0], fields[1]), &num)
+		count, err := fmt.Sscanf(snapOnlyName, format, &num)
 		if err != nil || count != 1 {
 			continue
 		}

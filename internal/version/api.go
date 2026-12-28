@@ -620,6 +620,13 @@ var APIExtensions = []string{
 	"storage_volume_snapshot_state",
 	"backup_import_copy",
 	"image_import_alias_description",
+	"projects_restricted_migrations_servers",
+	"projects_restricted_networks_peers",
+	"authorization_view_sensitive",
+	"network_type_routed",
+	"logging_loki_tenant",
+	"amd_sev_snp",
+	"instances_debug_repair_discard_bitmaps",
 
 	// Fork-only extensions. Keep these after every upstream entry so that
 	// merging upstream only ever conflicts at this boundary, and so an

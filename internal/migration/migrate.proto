@@ -132,6 +132,10 @@ message MigrationHeader {
 	/* Upstream numbers this field 18, which this fork uses for cephDriver,
 	 * so the fork moves it like blockFeatures. */
 	optional string				uuid			= 22;
+
+	/* Upstream numbers this field 19, which this fork uses for blockFeatures,
+	 * so the fork moves it likewise. */
+	optional uint32				diskChannels		= 23;
 }
 
 message MigrationControl {
