@@ -57,6 +57,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/device"
 	deviceConfig "github.com/lxc/incus/v7/internal/server/device/config"
 	"github.com/lxc/incus/v7/internal/server/device/nictype"
+	pcidev "github.com/lxc/incus/v7/internal/server/device/pci"
 	"github.com/lxc/incus/v7/internal/server/instance"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/cfg"
 	"github.com/lxc/incus/v7/internal/server/instance/drivers/edk2"
@@ -122,6 +123,18 @@ const qemuDiskMaxWriteZeroes = 64 * 1024 * 1024
 // qemuAgentMaxResponseSize bounds the replies read from the agent, which the guest controls.
 const qemuAgentMaxResponseSize = 16 * 1024 * 1024
 
+// qemuBitmapMaxPerDisk is the maximum number of dirty bitmaps on a disk, QEMU keeps each of them in host memory.
+const qemuBitmapMaxPerDisk = 16
+
+// qemuBitmapMinGranularity is the smallest dirty bitmap granularity in bytes, also the smallest QEMU picks by default.
+const qemuBitmapMinGranularity = 4096
+
+// qemuMetadataImageClusterSize is the qcow2 cluster size of the metadata images, qemu-img's default.
+const qemuMetadataImageClusterSize = 65536
+
+// qemuMetadataImageMinMaxSize is the smallest size limit applied to a metadata image.
+const qemuMetadataImageMinMaxSize = 8 * 1024 * 1024
+
 // qemuMountTagMaxLength defines the maximum number of characters allowed for the mount tag added to the QEMU configuration.
 const qemuMountTagMaxLength = 30
 
@@ -130,6 +143,9 @@ const qemuMountTag9pMaxLength = 25
 
 // qemuMountTagPrefix is the prefix used for QEMU mount tags for directory shares.
 const qemuMountTagPrefix = "incus_"
+
+// qemuAgentCertMaxSize is the maximum size of an agent certificate or key file.
+const qemuAgentCertMaxSize = 64 * 1024
 
 // qemuSparseUSBPorts is the amount of sparse USB ports for VMs.
 // 4 are reserved, and the other 4 can be used for any USB device.
@@ -171,10 +187,24 @@ var (
 
 // qemuLiveMigration is a live migration send, abortable until handedOver is closed, done is closed after its cleanup.
 type qemuLiveMigration struct {
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
 	handedOver chan struct{}
 	done       chan struct{}
 }
+
+// qemuOverlayLimit tracks the size limit of a temporary overlay.
+type qemuOverlayLimit struct {
+	mu      sync.Mutex
+	reached func()
+	paused  bool
+	removed bool
+}
+
+// qemuOverlayLimits tracks the temporary overlays with a size limit, by instance and file node.
+var (
+	qemuOverlayLimits   = map[string]map[string]*qemuOverlayLimit{}
+	qemuOverlayLimitsMu sync.Mutex
+)
 
 // qemuLiveMigrations tracks instances with a live migration send in progress.
 var (
@@ -417,6 +447,7 @@ type qemu struct {
 	// Stateful migration streams.
 	migrationReceiveStateful   map[string]io.ReadWriteCloser
 	migrationReceiveStateExtra []io.ReadWriteCloser
+	migrationReceiveDiskConns  []io.ReadWriteCloser
 	migrationDirtyBitmaps      bool
 
 	// Cancelled if the migration source fails partway through.
@@ -568,6 +599,15 @@ func (d *qemu) getMonitorEventHandler() func(event string, data map[string]any) 
 	s := d.state
 
 	return func(event string, data map[string]any) {
+		if event == qmp.EventBlockWriteThreshold {
+			fileNode, ok := data["node-name"].(string)
+			if ok {
+				overlayLimitReached(project.Instance(instProject.Name, instanceName), fileNode)
+			}
+
+			return
+		}
+
 		if event == qmp.EventDeviceDeleted {
 			devID, ok := data["device"].(string)
 			if !ok || (!strings.HasPrefix(devID, "cpu") && !strings.HasPrefix(devID, qemuDeviceIDPrefix)) {
@@ -833,27 +873,65 @@ func (d *qemu) generateAgentCert() (string, string, string, string, error) {
 	}
 
 	// Read all the files
-	agentCert, err := os.ReadFile(agentCertFile)
+	agentCert, err := readAgentCertFile(agentCertFile)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	agentKey, err := os.ReadFile(agentKeyFile)
+	agentKey, err := readAgentCertFile(agentKeyFile)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientCert, err := os.ReadFile(clientCertFile)
+	clientCert, err := readAgentCertFile(clientCertFile)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
-	clientKey, err := os.ReadFile(clientKeyFile)
+	clientKey, err := readAgentCertFile(clientKeyFile)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	// Existing files may have come with an image or backup.
+	err = validateAgentClientKey(clientKey)
 	if err != nil {
 		return "", "", "", "", err
 	}
 
 	return string(agentCert), string(agentKey), string(clientCert), string(clientKey), nil
+}
+
+// readAgentCertFile reads an agent certificate or key file, refusing oversized ones.
+func readAgentCertFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	content, err := io.ReadAll(localUtil.MaxBytesReader(f, qemuAgentCertMaxSize))
+	if err != nil {
+		return nil, fmt.Errorf("Failed reading %q: %w", path, err)
+	}
+
+	return content, nil
+}
+
+// validateAgentClientKey only accepts the kind of key we generate (EC) as loading others can be very expensive.
+func validateAgentClientKey(key []byte) error {
+	block, _ := pem.Decode(key)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		return errors.New("Agent client key isn't an EC private key")
+	}
+
+	_, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("Invalid agent client key: %w", err)
+	}
+
+	return nil
 }
 
 // Freeze freezes the instance.
@@ -954,7 +1032,7 @@ func (d *qemu) waitStopHook() {
 }
 
 // liveMigrationTrack registers a live migration send so a stopping guest can abort it.
-func (d *qemu) liveMigrationTrack(cancel context.CancelFunc) *qemuLiveMigration {
+func (d *qemu) liveMigrationTrack(cancel context.CancelCauseFunc) *qemuLiveMigration {
 	m := &qemuLiveMigration{cancel: cancel, handedOver: make(chan struct{}), done: make(chan struct{})}
 
 	qemuLiveMigrationsMu.Lock()
@@ -984,6 +1062,138 @@ func (d *qemu) liveMigrationDone(m *qemuLiveMigration) {
 	close(m.done)
 }
 
+// liveMigrationFail cancels a live migration send still owning the guest state, without waiting for its cleanup.
+func (d *qemu) liveMigrationFail(cause error) {
+	qemuLiveMigrationsMu.Lock()
+	m, ok := qemuLiveMigrations[project.Instance(d.Project().Name, d.Name())]
+	qemuLiveMigrationsMu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	select {
+	case <-m.handedOver:
+	default:
+		m.cancel(cause)
+	}
+}
+
+// overlayLimitSet limits the size of a temporary overlay.
+// onLimit runs once the overlay reaches limit, the guest is then paused should it reach hardLimit before it is gone.
+func (d *qemu) overlayLimitSet(monitor *qmp.Monitor, overlayNode string, limit int64, hardLimit int64, onLimit func()) error {
+	fileNode := ephemeralSnapshotFileName(overlayNode)
+	entry := &qemuOverlayLimit{}
+
+	entry.reached = func() {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+
+		if entry.removed {
+			return
+		}
+
+		if onLimit != nil {
+			d.logger.Warn("Temporary storage snapshot reached its size limit", logger.Ctx{"overlay": overlayNode, "limit": limit})
+
+			go onLimit()
+			onLimit = nil
+
+			if hardLimit > limit {
+				err := monitor.BlockSetWriteThreshold(fileNode, hardLimit)
+				if err == nil {
+					return
+				}
+			}
+		}
+
+		// Nothing else keeps the overlay from filling up the host.
+		d.logger.Warn("Temporary storage snapshot is out of room, pausing the instance until it is merged", logger.Ctx{"overlay": overlayNode, "limit": hardLimit})
+
+		err := monitor.Pause()
+		if err != nil {
+			d.logger.Error("Failed pausing instance", logger.Ctx{"err": err})
+			return
+		}
+
+		entry.paused = true
+	}
+
+	instKey := project.Instance(d.Project().Name, d.Name())
+
+	qemuOverlayLimitsMu.Lock()
+	if qemuOverlayLimits[instKey] == nil {
+		qemuOverlayLimits[instKey] = map[string]*qemuOverlayLimit{}
+	}
+
+	qemuOverlayLimits[instKey][fileNode] = entry
+	qemuOverlayLimitsMu.Unlock()
+
+	if onLimit == nil {
+		limit = hardLimit
+	}
+
+	return monitor.BlockSetWriteThreshold(fileNode, limit)
+}
+
+// overlayLimitRelease forgets the size limit of a temporary overlay that is gone, resuming a guest it had paused.
+func (d *qemu) overlayLimitRelease(monitor *qmp.Monitor, overlayNode string) {
+	instKey := project.Instance(d.Project().Name, d.Name())
+	fileNode := ephemeralSnapshotFileName(overlayNode)
+
+	qemuOverlayLimitsMu.Lock()
+	entry := qemuOverlayLimits[instKey][fileNode]
+	delete(qemuOverlayLimits[instKey], fileNode)
+	qemuOverlayLimitsMu.Unlock()
+
+	if entry == nil {
+		return
+	}
+
+	entry.mu.Lock()
+	entry.removed = true
+	paused := entry.paused
+	entry.mu.Unlock()
+
+	if !paused {
+		return
+	}
+
+	err := d.resumeGuest(monitor)
+	if err != nil {
+		d.logger.Error("Failed resuming instance", logger.Ctx{"err": err})
+	}
+}
+
+// overlayLimitPaused returns whether the guest is paused because of a temporary overlay that is out of room.
+func (d *qemu) overlayLimitPaused() bool {
+	qemuOverlayLimitsMu.Lock()
+	defer qemuOverlayLimitsMu.Unlock()
+
+	for _, entry := range qemuOverlayLimits[project.Instance(d.Project().Name, d.Name())] {
+		entry.mu.Lock()
+		paused := entry.paused
+		entry.mu.Unlock()
+
+		if paused {
+			return true
+		}
+	}
+
+	return false
+}
+
+// overlayLimitReached handles a temporary overlay growing past its write threshold.
+func overlayLimitReached(instKey string, fileNode string) {
+	qemuOverlayLimitsMu.Lock()
+	entry := qemuOverlayLimits[instKey][fileNode]
+	qemuOverlayLimitsMu.Unlock()
+
+	if entry != nil {
+		entry.reached()
+	}
+}
+
 // liveMigrationAbort cancels a live migration send still owning the guest state and waits for its cleanup.
 func (d *qemu) liveMigrationAbort() {
 	qemuLiveMigrationsMu.Lock()
@@ -1001,7 +1211,7 @@ func (d *qemu) liveMigrationAbort() {
 	}
 
 	d.logger.Warn("Aborting the live migration of a stopping instance")
-	m.cancel()
+	m.cancel(errors.New("Instance stopped during the live migration"))
 
 	select {
 	case <-m.done:
@@ -1035,6 +1245,10 @@ func (d *qemu) runStopHook(target string, reason string) error {
 
 	// Let temporary disk overlays be merged back before QEMU goes away.
 	d.diskOverlaysWait()
+
+	qemuOverlayLimitsMu.Lock()
+	delete(qemuOverlayLimits, project.Instance(d.Project().Name, d.Name()))
+	qemuOverlayLimitsMu.Unlock()
 
 	// If QEMU is still running, stop it (handles reboot).
 	monitor, err := qmp.Connect(d.monitorPath(), qemuSerialChardevName, nil, d.QMPLogFilePath(), qemuDetachDisk(d.state, d.id))
@@ -1556,22 +1770,56 @@ func (d *qemu) restoreStateWait(ctx context.Context, monitor *qmp.Monitor) error
 
 // startMigrationSnapshotExport starts the NBD server an incoming disk snapshot gets written through.
 func (d *qemu) startMigrationSnapshotExport(monitor *qmp.Monitor, blockExport string) (net.Conn, error) {
-	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), 1)
+	nbdConns, err := d.startMigrationSnapshotExports(monitor, []string{blockExport})
+	if err != nil {
+		return nil, err
+	}
+
+	return nbdConns[0], nil
+}
+
+// startMigrationSnapshotExports starts the NBD server incoming disk snapshots get written through.
+// It returns a connection to it per export, as the source picks the export on each connection.
+func (d *qemu) startMigrationSnapshotExports(monitor *qmp.Monitor, blockExports []string) ([]net.Conn, error) {
+	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), len(blockExports))
 	if err != nil {
 		return nil, fmt.Errorf("Failed starting NBD server: %w", err)
 	}
 
 	d.logger.Debug("Migration NBD server started")
 
-	err = monitor.NBDBlockExportAdd(blockExport, blockExport, true, "", nil)
-	if err != nil {
-		_ = nbdConn.Close()
-		_ = monitor.NBDServerStop()
+	nbdConns := []net.Conn{nbdConn}
 
-		return nil, fmt.Errorf("Failed adding disk to NBD server: %w", err)
+	reverter := revert.New()
+	defer reverter.Fail()
+
+	reverter.Add(func() {
+		for _, conn := range nbdConns {
+			_ = conn.Close()
+		}
+
+		_ = monitor.NBDServerStop()
+	})
+
+	for range len(blockExports) - 1 {
+		conn, err := net.Dial("unix", d.nbdPath())
+		if err != nil {
+			return nil, fmt.Errorf("Failed connecting to NBD server: %w", err)
+		}
+
+		nbdConns = append(nbdConns, conn)
 	}
 
-	return nbdConn, nil
+	for _, blockExport := range blockExports {
+		err = monitor.NBDBlockExportAdd(blockExport, blockExport, true, "", nil)
+		if err != nil {
+			return nil, fmt.Errorf("Failed adding disk to NBD server: %w", err)
+		}
+	}
+
+	reverter.Success()
+
+	return nbdConns, nil
 }
 
 // receiveMigrationSnapshot handles an incoming disk snapshot during migration.
@@ -1586,10 +1834,93 @@ func (d *qemu) receiveMigrationSnapshot(monitor *qmp.Monitor, blockExport string
 		}
 	}
 
-	defer func() {
-		_ = nbdConn.Close()
+	defer func() { _ = monitor.NBDServerStop() }()
+
+	d.forwardMigrationSnapshot(filesystemConn, nbdConn)
+
+	return nil
+}
+
+// receiveMigrationSnapshots exports the root disk and all dependent volumes at once, each over its own
+// connection, so the source can keep them in sync while the guest runs.
+func (d *qemu) receiveMigrationSnapshots(monitor *qmp.Monitor, filesystemConn io.ReadWriteCloser) error {
+	diskNames, err := d.migrationDependentDiskNames()
+	if err != nil {
+		return err
+	}
+
+	if len(diskNames) != len(d.migrationReceiveDiskConns) {
+		return fmt.Errorf("Expected %d disk transfer connections, got %d", len(diskNames), len(d.migrationReceiveDiskConns))
+	}
+
+	blockExports := diskNames
+	conns := d.migrationReceiveDiskConns
+
+	if d.migrationRootDisk {
+		rootDevName, _, err := internalInstance.GetRootDiskDevice(d.expandedDevices.CloneNative())
+		if err != nil {
+			return fmt.Errorf("Failed getting instance root disk: %w", err)
+		}
+
+		blockExports = append([]string{d.blockNodeName(linux.PathNameEncode(rootDevName))}, diskNames...)
+		conns = append([]io.ReadWriteCloser{filesystemConn}, conns...)
+	}
+
+	// Exporting freshly received disks can hold the monitor for a while on slow storage,
+	// so have it done before the state transfer commands are sent.
+	nbdConns, err := d.startMigrationSnapshotExports(monitor, blockExports)
+	if err != nil {
+		return err
+	}
+
+	go func() {
+		var wg sync.WaitGroup
+
+		for i, nbdConn := range nbdConns {
+			wg.Go(func() { d.forwardMigrationSnapshot(conns[i], nbdConn) })
+		}
+
+		wg.Wait()
 		_ = monitor.NBDServerStop()
 	}()
+
+	return nil
+}
+
+// migrationDependentDiskNames returns the block node names of the dependent volumes being migrated.
+func (d *qemu) migrationDependentDiskNames() ([]string, error) {
+	if len(d.disksToMigrate) == 0 {
+		return nil, nil
+	}
+
+	pool, err := d.getStoragePool()
+	if err != nil {
+		return nil, fmt.Errorf("Failed fetching instance storage pool: %w", err)
+	}
+
+	config, err := pool.GenerateInstanceBackupConfig(d, false, true, nil)
+	if err != nil {
+		return nil, fmt.Errorf("Failed generating instance backup config: %w", err)
+	}
+
+	devicesMap := storagePools.DevicesMapFromBackupConfig(config)
+
+	diskNames := make([]string, 0, len(d.disksToMigrate))
+	for _, vol := range d.disksToMigrate {
+		deviceName := storagePools.DeviceByPoolAndVolume(devicesMap, vol.Pool, vol.Name)
+		if deviceName == "" {
+			return nil, fmt.Errorf("Failed to find device for volume %q on pool %q", vol.Name, vol.Pool)
+		}
+
+		diskNames = append(diskNames, d.blockNodeName(linux.PathNameEncode(deviceName)))
+	}
+
+	return diskNames, nil
+}
+
+// forwardMigrationSnapshot relays an incoming disk snapshot between the source and the local NBD server.
+func (d *qemu) forwardMigrationSnapshot(filesystemConn io.ReadWriteCloser, nbdConn net.Conn) {
+	defer func() { _ = nbdConn.Close() }()
 
 	d.logger.Debug("Migration storage NBD export starting")
 
@@ -1615,8 +1946,6 @@ func (d *qemu) receiveMigrationSnapshot(monitor *qmp.Monitor, blockExport string
 
 	filesystemConn.Close()
 	d.logger.Debug("Migration storage NBD export finished")
-
-	return nil
 }
 
 // restoreState restores VM state from state file or from migration source if d.migrationReceiveStateful set.
@@ -1629,7 +1958,12 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 
 		// Perform non-shared storage transfer if requested.
 		filesystemConn := d.migrationReceiveStateful[api.SecretNameFilesystem]
-		if filesystemConn != nil {
+		if filesystemConn != nil && len(d.migrationReceiveDiskConns) > 0 {
+			err := d.receiveMigrationSnapshots(monitor, filesystemConn)
+			if err != nil {
+				return err
+			}
+		} else if filesystemConn != nil {
 			var rootDiskName string
 			var rootNBDConn net.Conn
 
@@ -1658,29 +1992,14 @@ func (d *qemu) restoreState(monitor *qmp.Monitor) error {
 					}
 				}
 
-				pool, err := d.getStoragePool()
+				diskNames, err := d.migrationDependentDiskNames()
 				if err != nil {
-					d.logger.Error("Failed fetching instance storage pool", logger.Ctx{"err": err})
+					d.logger.Error("Failed resolving dependent volumes", logger.Ctx{"err": err})
 					return
 				}
 
-				config, err := pool.GenerateInstanceBackupConfig(d, false, true, nil)
-				if err != nil {
-					d.logger.Error("Failed generating instance backup config", logger.Ctx{"err": err})
-					return
-				}
-
-				devicesMap := storagePools.DevicesMapFromBackupConfig(config)
-
-				for _, vol := range d.disksToMigrate {
-					d.logger.Debug("Receiving dependent volume", logger.Ctx{"name": vol.Name, "pool": vol.Pool})
-					deviceName := storagePools.DeviceByPoolAndVolume(devicesMap, vol.Pool, vol.Name)
-					if deviceName == "" {
-						d.logger.Error("Failed to find requested device", logger.Ctx{"pool": vol.Pool, "volName": vol.Name})
-						return
-					}
-
-					diskName := d.blockNodeName(linux.PathNameEncode(deviceName))
+				for i, diskName := range diskNames {
+					d.logger.Debug("Receiving dependent volume", logger.Ctx{"name": d.disksToMigrate[i].Name, "pool": d.disksToMigrate[i].Pool})
 
 					err = d.receiveMigrationSnapshot(monitor, diskName, filesystemConn, nil)
 					if err != nil {
@@ -2176,7 +2495,7 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 
 	// Setup a new operation if needed.
 	if op == nil {
-		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionStart, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
+		op, err = operationlock.CreateWaitGetOwn(d.Project().Name, d.Name(), d.op, operationlock.ActionStart, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
 		if err != nil {
 			if errors.Is(err, operationlock.ErrNonReusuableSucceeded) {
 				// An existing matching operation has now succeeded, return.
@@ -2342,7 +2661,13 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 		return err
 	}
 
-	err = os.MkdirAll(d.DevicesPath(), 0o711)
+	// Disk shares stay mounted in there while the VM runs, keep other users out.
+	err = os.MkdirAll(d.DevicesPath(), 0o700)
+	if err != nil {
+		return err
+	}
+
+	err = os.Chmod(d.DevicesPath(), 0o700)
 	if err != nil {
 		return err
 	}
@@ -2460,6 +2785,11 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 		}
 
 		devConfs = append(devConfs, runConf)
+	}
+
+	err = checkIOMMUNeighbors(devConfs...)
+	if err != nil {
+		return err
 	}
 
 	// Setup the config drive readonly bind mount. Important that this come after the root disk device start.
@@ -3143,10 +3473,13 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 	// for it to rebuild its boot config and to take into account the devices bootindex settings.
 	// This also means we cannot start the QEMU process with the -no-reboot flag, so we set the same reboot
 	// action below after this call.
-	err = monitor.Reset()
-	if err != nil {
-		err = fmt.Errorf("Failed resetting VM: %w", err)
-		return err
+	// SEV-ES guests can't be reset as their CPU state is already encrypted at this point.
+	if !util.IsTrue(d.expandedConfig["security.sev"]) || !util.IsTrue(d.expandedConfig["security.sev.policy.es"]) {
+		err = monitor.Reset()
+		if err != nil {
+			err = fmt.Errorf("Failed resetting VM: %w", err)
+			return err
+		}
 	}
 
 	// Set our default actions. Those can still be overridden in the event handler when Incus is running.
@@ -3154,6 +3487,11 @@ func (d *qemu) start(stateful bool, op *operationlock.InstanceOperation) (err er
 		"shutdown": "poweroff",
 		"reboot":   "reset",
 		"panic":    "exit-failure",
+	}
+
+	// Guests with encrypted CPU state can't be reset, have them go through a full restart instead.
+	if d.sevEncryptedState() {
+		actions["reboot"] = "shutdown"
 	}
 
 	err = monitor.SetAction(actions)
@@ -3298,6 +3636,31 @@ func (d *qemu) setupSEV(fdFiles *[]*os.File) (*qemuSevOpts, error) {
 	cbitpos := sevCapabilities.CBitPos
 	reducedPhysBits := sevCapabilities.ReducedPhysBits
 
+	sevOpts := &qemuSevOpts{}
+	sevOpts.cbitpos = cbitpos
+	sevOpts.reducedPhysBits = reducedPhysBits
+
+	if util.IsTrue(d.expandedConfig["security.sev.policy.snp"]) {
+		_, sevSNP := info.Features["sev-snp"]
+		if !sevSNP {
+			return nil, errors.New("AMD SEV-SNP is not supported by the host")
+		}
+
+		if util.IsTrue(d.expandedConfig["security.sev.policy.es"]) {
+			return nil, errors.New("AMD SEV-SNP can't be combined with the SEV-ES policy")
+		}
+
+		if d.expandedConfig["security.sev.session.dh"] != "" || d.expandedConfig["security.sev.session.data"] != "" {
+			return nil, errors.New("AMD SEV-SNP doesn't support session keys")
+		}
+
+		// Allow SMT and set the mandatory reserved bit.
+		sevOpts.snp = true
+		sevOpts.policy = "0x30000"
+
+		return sevOpts, nil
+	}
+
 	// Write user's dh-cert and session-data to file descriptors.
 	var dhCertFD, sessionDataFD int
 	if d.expandedConfig["security.sev.session.dh"] != "" {
@@ -3338,9 +3701,6 @@ func (d *qemu) setupSEV(fdFiles *[]*os.File) (*qemuSevOpts, error) {
 		sessionDataFD = d.addFileDescriptor(fdFiles, sessionData)
 	}
 
-	sevOpts := &qemuSevOpts{}
-	sevOpts.cbitpos = cbitpos
-	sevOpts.reducedPhysBits = reducedPhysBits
 	if dhCertFD > 0 && sessionDataFD > 0 {
 		sevOpts.dhCertFD = fmt.Sprintf("/proc/self/fd/%d", dhCertFD)
 		sevOpts.sessionDataFD = fmt.Sprintf("/proc/self/fd/%d", sessionDataFD)
@@ -4002,6 +4362,11 @@ func (d *qemu) deviceStart(dev device.Device, instanceRunning bool) (*deviceConf
 	if runConf != nil {
 		// If instance is running and then live attach device.
 		if instanceRunning {
+			err = checkIOMMUNeighbors(runConf)
+			if err != nil {
+				return nil, err
+			}
+
 			// Attach NIC to running instance.
 			if len(runConf.NetworkInterface) > 0 {
 				err = d.deviceAttachNIC(dev.Name(), runConf)
@@ -4716,6 +5081,30 @@ func (d *qemu) removeNvramRunCopies() error {
 	return nil
 }
 
+// nvramMaxSize returns the size of the largest UEFI variables template, which no copy of them exceeds.
+func (d *qemu) nvramMaxSize() (int64, error) {
+	firmwares, err := edk2.GetArchitectureFirmwarePairs(d.architecture)
+	if err != nil {
+		return 0, err
+	}
+
+	var maxSize int64
+	for _, firmware := range firmwares {
+		if firmware.Vars == "" {
+			continue
+		}
+
+		fi, err := os.Stat(firmware.Vars)
+		if err != nil {
+			continue
+		}
+
+		maxSize = max(maxSize, fi.Size())
+	}
+
+	return maxSize, nil
+}
+
 // startNvramMirror mirrors the local copy of the UEFI variables back to the instance volume.
 func (d *qemu) startNvramMirror(seed bool) error {
 	_, err := os.Lstat(d.nvramPath())
@@ -4735,8 +5124,14 @@ func (d *qemu) startNvramMirror(seed bool) error {
 	runPath := filepath.Join(d.RunPath(), name)
 
 	if seed {
+		// The instance volume may hold anything and the run path is usually a tmpfs.
+		maxSize, err := d.nvramMaxSize()
+		if err != nil {
+			return err
+		}
+
 		// Copy the file itself rather than going through the qemu.nvram symlink.
-		err = mirror.CopyFile(filepath.Join(d.Path(), name), runPath)
+		err = mirror.SeedFile(filepath.Join(d.Path(), name), runPath, maxSize)
 		if err != nil {
 			return fmt.Errorf("Failed copying NVRAM file: %w", err)
 		}
@@ -5556,7 +5951,15 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 			roPath: firmware.Code,
 		}
 
-		if firmware.Vars != "" {
+		if firmware.Vars == "" {
+			// Unified firmware images (e.g. AMD SEV) are loaded as a ROM.
+			for i := range conf {
+				if conf[i].Name == "machine" {
+					conf[i].Entries["firmware"] = firmware.Code
+					break
+				}
+			}
+		} else {
 			// Open the UEFI NVRAM file and pass it via file descriptor to QEMU.
 			// This is so the QEMU process can still read/write the file after it has dropped its user privs.
 			nvRAMPath, err := d.nvramRunPath()
@@ -5573,9 +5976,9 @@ func (d *qemu) generateQemuConfig(bs *qemuBootState, mountInfo *storagePools.Mou
 
 				driveFirmwareOpts.nvramFDs = append(driveFirmwareOpts.nvramFDs, d.addFileDescriptor(fdFiles, nvRAMFile))
 			}
-		}
 
-		conf = append(conf, qemuDriveFirmware(&driveFirmwareOpts)...)
+			conf = append(conf, qemuDriveFirmware(&driveFirmwareOpts)...)
+		}
 	}
 
 	// QMP socket. Reference it through a short /proc/self/fd path to handle
@@ -6514,8 +6917,25 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 	qcow2Path := d.imageMetadataPath(devName)
 	savedPath := d.savedImageMetadataPath(devName)
 
+	// Get size of disk block device.
+	blockDiskSize, err := rawImageSize(rawPath)
+	if err != nil {
+		return "", "", fmt.Errorf("Error getting block device size %q: %w", rawPath, err)
+	}
+
 	// A copy saved by a clean stop is the only one that still matches the disk.
 	if util.PathExists(savedPath) {
+		// Bitmaps created by older releases can take more than the host is willing to copy and load.
+		savedSize, err := fileDataSize(savedPath)
+		if err != nil {
+			return "", "", fmt.Errorf("Failed getting the size of metadata image %q: %w", savedPath, err)
+		}
+
+		maxSize := qemuMetadataImageMaxSize(blockDiskSize)
+		if savedSize > maxSize {
+			return "", "", fmt.Errorf("Saved metadata image %q is larger than expected (%s, maximum %s), the dirty bitmaps can be discarded with the %q repair action", savedPath, units.GetByteSizeStringIEC(savedSize, 2), units.GetByteSizeStringIEC(maxSize, 2), "discard-bitmaps")
+		}
+
 		err = mirror.CopyFile(savedPath, qcow2Path)
 		if err != nil {
 			return "", "", fmt.Errorf("Failed loading metadata image %q: %w", savedPath, err)
@@ -6540,13 +6960,18 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 		}
 
 		if imgInfo.Format != storageDrivers.BlockVolumeTypeQcow2 {
-			return "", "", fmt.Errorf("Existing metadata image %q is not qcow2", qcow2Path)
+			return "", "", fmt.Errorf("Existing metadata image %q is not qcow2 (the %q repair action discards it)", qcow2Path, "discard-bitmaps")
 		}
 
-		// Get size of disk block device.
-		blockDiskSize, err := rawImageSize(rawPath)
+		// A metadata image never has a backing file, refuse one that names any.
+		if imgInfo.BackingFilename != "" {
+			return "", "", fmt.Errorf("Existing metadata image %q has a backing file (the %q repair action discards it)", qcow2Path, "discard-bitmaps")
+		}
+
+		// QEMU loads every bitmap in memory, refuse more or finer ones than it would have been asked for.
+		err = qemuBitmapCheckExisting(imgInfo.FormatSpecific.Data.Bitmaps)
 		if err != nil {
-			return "", "", fmt.Errorf("Error getting block device size %q: %w", rawPath, err)
+			return "", "", fmt.Errorf("Existing metadata image %q can't be used (the %q repair action discards it): %w", qcow2Path, "discard-bitmaps", err)
 		}
 
 		// Keep the metadata image in sync with the disk size as the volume
@@ -6568,12 +6993,6 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 	// calculate it's size and create an empty temporary raw image with the same size
 	// and use it.
 
-	// Get size of disk block device.
-	blockDiskSize, err := rawImageSize(rawPath)
-	if err != nil {
-		return "", "", fmt.Errorf("Error getting block device size %q: %w", rawPath, err)
-	}
-
 	rawSize := fmt.Sprintf("%d", blockDiskSize)
 	tmpPath := filepath.Join(qcow2Dir, fmt.Sprintf("%s.raw.tmp", devName))
 	defer func() {
@@ -6585,7 +7004,7 @@ func (d *qemu) ensureMetadataImage(rawPath string, devName string, qcow2 bool) (
 		return "", "", fmt.Errorf("Failed creating temporary raw data-file: %w", err)
 	}
 
-	_, err = subprocess.RunCommand("qemu-img", "create", "-f", "qcow2", "-o", fmt.Sprintf("data_file=%s,data_file_raw=on,preallocation=metadata", tmpPath), qcow2Path, rawSize)
+	_, err = subprocess.RunCommand("qemu-img", "create", "-f", "qcow2", "-o", fmt.Sprintf("cluster_size=%d,data_file=%s,data_file_raw=on,preallocation=metadata", qemuMetadataImageClusterSize, tmpPath), qcow2Path, rawSize)
 	if err != nil {
 		return "", "", fmt.Errorf("Failed creating qcow2 metadata image %q: %w", qcow2Path, err)
 	}
@@ -6962,7 +7381,10 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 
 			// Dependent disks get a metadata image like the root disk so they can hold persistent bitmaps.
 			if d.isDependentDisk(driveConf.DevName) && driveConf.FSType != "iso9660" && !slices.Contains(driveConf.Opts, "ro") {
-				qcow2Path, dataFilePath, err := d.ensureMetadataImage(srcDevPath, driveConf.DevName, driveConf.Qcow2)
+				// Use the opened file as its path may lead elsewhere by now (by PID as qemu-img opens it too).
+				rawPath := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), fd)
+
+				qcow2Path, dataFilePath, err := d.ensureMetadataImage(rawPath, driveConf.DevName, driveConf.Qcow2)
 				if err != nil {
 					return nil, err
 				}
@@ -7269,6 +7691,9 @@ func (d *qemu) addDriveConfig(qemuDev map[string]any, bootIndexes map[string]int
 					}
 
 					blockDev["backing"] = backingBlockDev
+				} else if driveConf.DataFilePath != "" {
+					// Tell QEMU to ignore any backing file named in the metadata image.
+					blockDev["backing"] = nil
 				}
 
 				// If the qcow2 has data-file set, add that file to the FD set and
@@ -7402,7 +7827,8 @@ func (d *qemu) addNetDevConfig(busName string, qemuDev map[string]any, bootIndex
 	// Returns the number of queues to use with NIC.
 	configureQueues := func(cpuCount int) int {
 		// Number of queues is the same as number of vCPUs. Run with a minimum of two queues.
-		queueCount := max(cpuCount, 2)
+		// The kernel doesn't allow more than 256 queues on a TAP device.
+		queueCount := min(max(cpuCount, 2), 256)
 
 		// Number of vectors is number of vCPUs * 2 (RX/TX) + 2 (config/control MSI-X).
 		vectors := 2*queueCount + 2
@@ -7985,8 +8411,7 @@ func (d *qemu) pid() (int, error) {
 		return -1, err
 	}
 
-	cmdLineProcFilePath := fmt.Sprintf("/proc/%d/cmdline", pid)
-	cmdLine, err := os.ReadFile(cmdLineProcFilePath)
+	cmdLine, err := linux.GetProcessCmdline(pid)
 	if err != nil {
 		return 0, nil // Process has gone.
 	}
@@ -8042,7 +8467,10 @@ func (d *qemu) qemuProcessMatches(cmdLine []byte) bool {
 		return false
 	}
 
-	return isQemu && bytes.Contains(cmdLine, []byte(d.localConfig["volatile.uuid"]))
+	// Match the whole argument as the UUID may also be part of another instance's name.
+	uuidArg := []byte("\x00-uuid\x00" + d.localConfig["volatile.uuid"] + "\x00")
+
+	return isQemu && bytes.Contains(cmdLine, uuidArg)
 }
 
 // findQemuPID scans the process list for this instance's QEMU, for when the pid file is missing or stale.
@@ -8062,17 +8490,42 @@ func (d *qemu) findQemuPID() int {
 			continue
 		}
 
-		cmdLine, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		cmdLine, err := linux.GetProcessCmdline(pid)
 		if err != nil {
 			continue
 		}
 
-		if d.qemuProcessMatches(cmdLine) {
+		// The command line is set by the process itself, also check its owner and binary.
+		if d.qemuProcessMatches(cmdLine) && d.qemuProcessTrusted(pid) {
 			return pid
 		}
 	}
 
 	return 0
+}
+
+// qemuProcessTrusted reports whether a process found through its command line can be a QEMU that we started.
+func (d *qemu) qemuProcessTrusted(pid int) bool {
+	var st unix.Stat_t
+	err := unix.Stat(fmt.Sprintf("/proc/%d", pid), &st)
+	if err != nil {
+		return false
+	}
+
+	// QEMU runs as root or as the unprivileged user it was told to switch to.
+	if st.Uid != 0 && st.Uid != d.state.OS.UnprivUID {
+		return false
+	}
+
+	// A setuid binary runs as root under any command line, so check the name of the binary too.
+	exePath, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+
+	exeName := filepath.Base(exePath)
+
+	return strings.Contains(exeName, "qemu-system") || strings.Contains(exeName, "qemu-kvm")
 }
 
 // forceStop kills the QEMU prorcess if running.
@@ -8364,6 +8817,15 @@ func (d *qemu) Restore(source instance.Instance, stateful bool, diskOnly bool) e
 		return err
 	}
 
+	// Check the snapshot's root disk before stopping the instance and restoring its volume.
+	if !diskOnly {
+		err = d.validateRestore(source)
+		if err != nil {
+			op.Done(err)
+			return err
+		}
+	}
+
 	// Stop the instance.
 	wasRunning := false
 	if d.IsRunning() {
@@ -8523,8 +8985,10 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 
 	defer op.Done(nil)
 
-	// Clean things up.
-	d.cleanup()
+	// Clean things up (a snapshot's paths are nested in those of its instance).
+	if !d.IsSnapshot() {
+		d.cleanup()
+	}
 
 	pool, err := storagePools.LoadByInstance(d.state, d)
 	if err != nil {
@@ -8598,35 +9062,37 @@ func (d *qemu) Rename(newName string, applyTemplateTrigger bool) error {
 		return err
 	}
 
-	// Rename the logging path.
-	newFullName := project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(internalUtil.LogPath(newFullName))
-	if util.PathExists(d.LogPath()) {
-		err := os.Rename(d.LogPath(), internalUtil.LogPath(newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return err
+	// Move the host-side paths (a snapshot has none of its own).
+	if !d.IsSnapshot() {
+		// Rename the logging path.
+		newFullName := project.Instance(d.Project().Name, newName)
+		_ = os.RemoveAll(internalUtil.LogPath(newFullName))
+		if util.PathExists(d.LogPath()) {
+			err := os.Rename(d.LogPath(), internalUtil.LogPath(newFullName))
+			if err != nil {
+				d.logger.Error("Failed renaming instance", ctxMap)
+				return err
+			}
 		}
-	}
 
-	// Rename the runtime path.
-	newFullName = project.Instance(d.Project().Name, d.Name())
-	_ = os.RemoveAll(internalUtil.RunPath(newFullName))
-	if util.PathExists(d.RunPath()) {
-		err := os.Rename(d.RunPath(), internalUtil.RunPath(newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return err
+		// Rename the runtime path.
+		_ = os.RemoveAll(internalUtil.RunPath(newFullName))
+		if util.PathExists(d.RunPath()) {
+			err := os.Rename(d.RunPath(), internalUtil.RunPath(newFullName))
+			if err != nil {
+				d.logger.Error("Failed renaming instance", ctxMap)
+				return err
+			}
 		}
-	}
 
-	// Rename the local metadata image path.
-	_ = os.RemoveAll(internalUtil.VarPath("virtual-machines-bitmaps", newFullName))
-	if util.PathExists(d.localImageMetadataDir()) {
-		err := os.Rename(d.localImageMetadataDir(), internalUtil.VarPath("virtual-machines-bitmaps", newFullName))
-		if err != nil {
-			d.logger.Error("Failed renaming instance", ctxMap)
-			return err
+		// Rename the local metadata image path.
+		_ = os.RemoveAll(internalUtil.VarPath("virtual-machines-bitmaps", newFullName))
+		if util.PathExists(d.localImageMetadataDir()) {
+			err := os.Rename(d.localImageMetadataDir(), internalUtil.VarPath("virtual-machines-bitmaps", newFullName))
+			if err != nil {
+				d.logger.Error("Failed renaming instance", ctxMap)
+				return err
+			}
 		}
 	}
 
@@ -8746,14 +9212,20 @@ func (d *qemu) detachDisk(name string) error {
 		return nil
 	}
 
-	// Record the device as detached.
-	d.localDevices[diskName]["attached"] = "false"
-
+	// Record the device as detached (using the current devices as they may have changed during the detach).
 	return d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		devices, err := dbCluster.APIToDevices(d.localDevices.CloneNative())
+		devices, err := dbCluster.GetInstanceDevices(ctx, tx.Tx(), d.id)
 		if err != nil {
 			return err
 		}
+
+		// Nothing to record if the disk was removed or replaced in the meantime.
+		disk, ok := devices[diskName]
+		if !ok || disk.Type != dbCluster.TypeDisk || disk.Config["pool"] != config["pool"] || disk.Config["source"] != config["source"] {
+			return nil
+		}
+
+		disk.Config["attached"] = "false"
 
 		return dbCluster.UpdateInstanceDevices(ctx, tx.Tx(), int64(d.id), devices)
 	})
@@ -8762,7 +9234,7 @@ func (d *qemu) detachDisk(name string) error {
 // Update the instance config.
 func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	// Setup a new operation.
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
+	op, err := operationlock.CreateWaitGetOwn(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance update operation: %w", err)
 	}
@@ -8795,8 +9267,14 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	}
 
 	if userRequested {
+		// Don't let the config or devices grow past the limits.
+		err := dbCluster.CheckGrowth(d.localConfig, args.Config, d.localDevices.CloneNative(), args.Devices.CloneNative())
+		if err != nil {
+			return err
+		}
+
 		// Validate the new config.
-		err := instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
+		err = instance.ValidConfig(d.state.OS, args.Config, false, d.dbType)
 		if err != nil {
 			return fmt.Errorf("Invalid config: %w", err)
 		}
@@ -8919,17 +9397,19 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	changedConfig := []string{}
 	for key := range oldExpandedConfig {
 		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
+			changedConfig = append(changedConfig, key)
 		}
 	}
 
 	for key := range d.expandedConfig {
-		if oldExpandedConfig[key] != d.expandedConfig[key] {
-			if !slices.Contains(changedConfig, key) {
-				changedConfig = append(changedConfig, key)
-			}
+		// Keys present in the old config were handled above.
+		_, ok := oldExpandedConfig[key]
+		if ok {
+			continue
+		}
+
+		if d.expandedConfig[key] != "" {
+			changedConfig = append(changedConfig, key)
 		}
 	}
 
@@ -9031,7 +9511,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	isRunning := d.IsRunning()
 
 	// Use the device interface to apply update changes.
-	err = d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
+	rootDiskUpdate, err := d.devicesUpdate(d, removeDevices, addDevices, updateDevices, oldExpandedDevices, isRunning, userRequested)
 	if err != nil {
 		return err
 	}
@@ -9052,6 +9532,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 			return err
 		}
 	}
+
+	// Hotplug that can't be taken back, applied once nothing else can fail.
+	var cpuHotplug func() error
+	var memoryHotplug func() error
 
 	if isRunning {
 		// Only certain keys can be changed on a running VM.
@@ -9107,6 +9591,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 
 		// Check only keys that support live update have changed.
 		for _, key := range changedConfig {
+			if key == "limits.cpu" && d.sevEncryptedState() {
+				return errors.New("CPU hotplug isn't supported with AMD SEV-ES or SEV-SNP")
+			}
+
 			if !isLiveUpdatable(key) {
 				return fmt.Errorf("Key %q cannot be updated when VM is running", key)
 			}
@@ -9127,9 +9615,10 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 			switch key {
 			case "limits.cpu":
 				oldValue := oldExpandedConfig["limits.cpu"]
+				oldLimit := 1
 
 				if oldValue != "" {
-					_, err := strconv.Atoi(oldValue)
+					oldLimit, err = strconv.Atoi(oldValue)
 					if err != nil {
 						return fmt.Errorf("Cannot update key %q when using CPU pinning or an explicit CPU topology and the VM is running", key)
 					}
@@ -9150,25 +9639,49 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 					return err
 				}
 
-				// Hotplug the CPUs.
-				err = d.setCPUs(monitor, limit)
-				if err != nil {
-					return fmt.Errorf("Failed updating cpu limit: %w", err)
+				apply := func() error {
+					// Hotplug the CPUs.
+					err := d.setCPUs(monitor, limit)
+					if err != nil {
+						return fmt.Errorf("Failed updating cpu limit: %w", err)
+					}
+
+					// A removal the guest hasn't completed yet gets recorded once it does.
+					err = d.saveCPUCount(monitor)
+					if err != nil && !errors.Is(err, errQemuCPURemovalPending) {
+						return fmt.Errorf("Failed recording vCPUs: %w", err)
+					}
+
+					return nil
 				}
 
-				// A removal the guest hasn't completed yet gets recorded once it does.
-				err = d.saveCPUCount(monitor)
-				if err != nil && !errors.Is(err, errQemuCPURemovalPending) {
-					return fmt.Errorf("Failed recording vCPUs: %w", err)
+				if limit <= oldLimit {
+					err = apply()
+					if err != nil {
+						return err
+					}
+
+					break
 				}
+
+				// Added vCPUs can't be taken back without the guest, so check the request now and plug last.
+				cpus, err := monitor.QueryHotpluggableCPUs()
+				if err != nil {
+					return fmt.Errorf("Failed to query hotpluggable CPUs: %w", err)
+				}
+
+				if limit > len(cpus) {
+					return fmt.Errorf("Failed updating cpu limit: Requested CPU count of %d exceeds instance current maximum of %d, restart required", limit, len(cpus))
+				}
+
+				cpuHotplug = apply
 
 			case "limits.memory":
-				err = d.updateMemoryLimit(value)
+				memoryHotplug, err = d.updateMemoryLimit(value)
 				if err != nil {
-					if err != nil {
-						return fmt.Errorf("Failed updating memory limit: %w", err)
-					}
+					return fmt.Errorf("Failed updating memory limit: %w", err)
 				}
+
 			case "security.csm":
 				// Defer rebuilding nvram until next start.
 				d.localConfig["volatile.apply_nvram"] = "true"
@@ -9199,21 +9712,24 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	d.ClearLimitsCPUNodes(changedConfig)
 
 	if d.architectureSupportsUEFI(d.architecture) && (slices.Contains(changedConfig, "security.secureboot") || slices.Contains(changedConfig, "security.csm")) {
-		// setupNvram() requires instance's config volume to be mounted.
-		// The easiest way to detect that is to check if instance is running.
-		// TODO: extend storage API to be able to check if volume is already mounted?
-		if !isRunning {
-			// Mount the instance's config volume.
-			_, err := d.mount()
-			if err != nil {
-				return err
+		// The instance gets unmounted again right away as its root disk can't be resized while in use.
+		err = func() error {
+			// setupNvram() requires instance's config volume to be mounted.
+			// The easiest way to detect that is to check if instance is running.
+			// TODO: extend storage API to be able to check if volume is already mounted?
+			if !isRunning {
+				// Mount the instance's config volume.
+				_, err := d.mount()
+				if err != nil {
+					return err
+				}
+
+				defer logger.WarnOnError(d.unmount, "Failed to unmount instance")
 			}
 
-			defer logger.WarnOnError(d.unmount, "Failed to unmount instance")
-		}
-
-		// Re-generate the NVRAM.
-		err = d.setupNvram()
+			// Re-generate the NVRAM.
+			return d.setupNvram()
+		}()
 		if err != nil {
 			return err
 		}
@@ -9227,6 +9743,27 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		}
 	}
 
+	// Update the root disk last as a resize can't be reverted if something else fails.
+	err = rootDiskUpdate()
+	if err != nil {
+		return err
+	}
+
+	// Same for hotplugged vCPUs and memory, the limits were checked earlier so this only fails if QEMU does.
+	if cpuHotplug != nil {
+		err = cpuHotplug()
+		if err != nil {
+			return err
+		}
+	}
+
+	if memoryHotplug != nil {
+		err = memoryHotplug()
+		if err != nil {
+			return fmt.Errorf("Failed updating memory limit: %w", err)
+		}
+	}
+
 	// Finally, apply the changes to the database.
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Snapshots should update only their descriptions and expiry date.
@@ -9237,6 +9774,11 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 		object, err := dbCluster.GetInstance(ctx, tx.Tx(), d.project.Name, d.name)
 		if err != nil {
 			return err
+		}
+
+		// Don't write to another instance which took over the name.
+		if object.ID != d.id {
+			return api.StatusErrorf(http.StatusConflict, "Instance %q was replaced by another instance", d.name)
 		}
 
 		object.Description = d.description
@@ -9274,7 +9816,7 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 			return err
 		}
 
-		// Re-check the project limits with the new config recorded, concurrent updates each passed on the old one.
+		// Re-check the project limits and restrictions with the new config recorded.
 		return project.CheckLimits(tx, d.project.Name)
 	})
 	if err != nil {
@@ -9368,20 +9910,21 @@ func (d *qemu) Update(args db.InstanceArgs, userRequested bool) error {
 	return nil
 }
 
-// updateMemoryLimit live updates the VM's memory limit by reszing the balloon device.
-func (d *qemu) updateMemoryLimit(newLimit string) error {
+// updateMemoryLimit live updates the VM's memory limit by resizing the balloon device.
+// A memory hotplug can't be taken back, so it is returned as a function for the caller to run last.
+func (d *qemu) updateMemoryLimit(newLimit string) (func() error, error) {
 	if newLimit == "" {
-		return nil
+		return nil, nil
 	}
 
 	if util.IsTrue(d.expandedConfig["limits.memory.hugepages"]) {
-		return errors.New("Cannot live update memory limit when using huge pages")
+		return nil, errors.New("Cannot live update memory limit when using huge pages")
 	}
 
 	// Check new size string is valid and convert to bytes.
 	newSizeBytes, err := ParseMemoryStr(newLimit)
 	if err != nil {
-		return fmt.Errorf("Invalid memory size: %w", err)
+		return nil, fmt.Errorf("Invalid memory size: %w", err)
 	}
 
 	newSizeMB := newSizeBytes / 1024 / 1024
@@ -9389,43 +9932,54 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 	// Connect to the monitor.
 	monitor, err := d.qmpConnect()
 	if err != nil {
-		return err // The VM isn't running as no monitor socket available.
+		return nil, err // The VM isn't running as no monitor socket available.
 	}
 
-	baseSizeBytes, err := monitor.GetMemorySizeBytes()
+	// Total memory of the VM (boot memory and anything hotplugged since), regardless of the balloon.
+	totalSizeBytes, err := monitor.GetMemorySizeBytes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	baseSizeMB := baseSizeBytes / 1024 / 1024
+	totalSizeMB := totalSizeBytes / 1024 / 1024
 
 	curSizeBytes, err := monitor.GetMemoryBalloonSizeBytes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	curSizeMB := curSizeBytes / 1024 / 1024
 
 	if curSizeMB == newSizeMB {
-		return nil
-	} else if baseSizeMB < newSizeMB {
-		if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
-			return fmt.Errorf("Memory hotplug feature is disabled")
-		}
+		return nil, nil
+	}
 
-		// Grab the current memory configuration.
-		baseMem, maxMem, _, err := monitor.MemoryConfiguration()
-		if err != nil {
-			return err
-		}
+	if totalSizeMB >= newSizeMB {
+		return nil, d.updateMemoryBalloon(monitor, newSizeBytes, curSizeBytes)
+	}
 
-		// Make sure that we're not exceeding the VM's configured maximum.
-		if newSizeBytes > maxMem {
-			return fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
-		}
+	if util.IsTrue(d.expandedConfig["security.sev"]) && util.IsTrue(d.expandedConfig["security.sev.policy.snp"]) {
+		return nil, errors.New("Memory hotplug isn't supported with AMD SEV-SNP")
+	}
 
-		// Add the memory.
-		err = d.hotplugMemory(monitor, newSizeBytes-curSizeBytes)
+	if util.IsFalse(d.expandedConfig["limits.memory.hotplug"]) || slices.Contains([]osinfo.OSType{osinfo.FreeBSD, osinfo.NetBSD}, d.GuestOS()) {
+		return nil, fmt.Errorf("Memory hotplug feature is disabled")
+	}
+
+	// Grab the current memory configuration.
+	baseMem, maxMem, _, err := monitor.MemoryConfiguration()
+	if err != nil {
+		return nil, err
+	}
+
+	// Make sure that we're not exceeding the VM's configured maximum.
+	if newSizeBytes > maxMem {
+		return nil, fmt.Errorf("Requested memory total of %s exceeds instance current maximum of %s, restart required", units.GetByteSizeStringIEC(newSizeBytes, 2), units.GetByteSizeStringIEC(maxMem, 2))
+	}
+
+	return func() error {
+		// Only add what the VM is missing, whatever is in the balloon is handed back by deflating it below.
+		err := d.hotplugMemory(monitor, newSizeBytes-totalSizeBytes)
 		if err != nil {
 			return err
 		}
@@ -9479,12 +10033,26 @@ func (d *qemu) updateMemoryLimit(newLimit string) error {
 				return err
 			}
 		}
-	}
+
+		// The added memory is the guest's to use whatever its balloon reports, so don't wait on it.
+		return monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
+	}, nil
+}
+
+// updateMemoryBalloon changes the balloon target and waits for the guest to follow when shrinking.
+func (d *qemu) updateMemoryBalloon(monitor *qmp.Monitor, newSizeBytes int64, curSizeBytes int64) error {
+	newSizeMB := newSizeBytes / 1024 / 1024
+	curSizeMB := curSizeBytes / 1024 / 1024
 
 	// Set effective memory size.
-	err = monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
+	err := monitor.SetMemoryBalloonSizeBytes(newSizeBytes)
 	if err != nil {
 		return err
+	}
+
+	// Nothing to wait for when growing, the guest may not have a balloon driver.
+	if newSizeMB > curSizeMB {
+		return nil
 	}
 
 	// Changing the memory balloon can take time, so poll the effective size to check it has shrunk within 1%
@@ -9635,7 +10203,7 @@ func (d *qemu) removeDiskDevices() error {
 		}
 
 		// Always try to unmount the host side.
-		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH)
+		_ = unix.Unmount(filepath.Join(d.DevicesPath(), f.Name()), unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 
 		// Remove the entry.
 		diskPath := filepath.Join(d.DevicesPath(), f.Name())
@@ -9982,7 +10550,7 @@ func (d *qemu) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties m
 			return nil, err
 		}
 
-		err = yaml.Load(content, &meta)
+		err = yaml.Load(content, &meta, localUtil.YAMLNoAliases)
 		if err != nil {
 			_ = metaTarWriter.Close()
 			d.logger.Error("Failed exporting instance", ctxMap)
@@ -10175,27 +10743,32 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 		return errors.New("Live migration requires migration.stateful to be set to true")
 	}
 
-	// Setup a new operation.
-	op := operationlock.Get(d.Project().Name, d.Name())
-	if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
-		return errors.New("The instance is already being migrated")
-	}
+	// Setup a new operation, unless the caller already holds the lock.
+	var op *operationlock.InstanceOperation
+	if args.InstanceOperation == nil {
+		op = operationlock.Get(d.Project().Name, d.Name())
+		if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
+			return errors.New("The instance is already being migrated")
+		}
 
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
-	if err != nil {
-		return err
+		var err error
+
+		op, err = operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Let an ongoing snapshot finish first.
-	err = d.migrateSnapshotWait()
+	err := d.migrateSnapshotWait()
 	if err != nil {
 		op.Done(err)
 		return err
 	}
 
 	// Let a guest stopping during the transfer abort the migration, its stop hook then waits for the cleanup.
-	migrateCtx, cancelMigrate := context.WithCancel(context.Background())
-	defer cancelMigrate()
+	migrateCtx, cancelMigrate := context.WithCancelCause(context.Background())
+	defer cancelMigrate(nil)
 
 	if args.Live {
 		defer d.waitStopHook()
@@ -10331,6 +10904,11 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 		// Offer to carry the persistent bitmaps in the state transfer.
 		offerHeader.DirtyBitmaps = new(true)
+
+		// Offer a connection per dependent volume so they can all be synced before the guest pauses.
+		if args.FilesystemConnExtra != nil {
+			offerHeader.DiskChannels = new(uint32(localMigration.MaxExtraConns))
+		}
 	}
 
 	// Offer the identity of the remote shared storage backend, if any, so that a
@@ -10527,6 +11105,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 	// wait for the connection to be established.
 	var stateConn io.ReadWriteCloser
 	var stateConnExtra []io.ReadWriteCloser
+	var diskConns []io.ReadWriteCloser
 	if args.Live && respHeader.Criu != nil && *respHeader.Criu == migration.CRIUType_VM_QEMU {
 		// Negotiation can take a while on a busy server, so the state connections get their own timeout.
 		stateCtx, stateCancel := context.WithTimeout(context.Background(), time.Second*10)
@@ -10549,6 +11128,22 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 			}
 
 			stateConnExtra, err = args.StateConnExtra(stateCtx, int(channels))
+			if err != nil {
+				op.Done(err)
+				return err
+			}
+		}
+
+		// The target asks for a connection per dependent volume when it can take them all at once.
+		diskChannels := respHeader.GetDiskChannels()
+		if diskChannels > 0 {
+			if diskChannels > localMigration.MaxExtraConns || int(diskChannels) != len(dependentVolumes) || args.FilesystemConnExtra == nil {
+				err = fmt.Errorf("Unexpected request for %d disk transfer channels", diskChannels)
+				op.Done(err)
+				return err
+			}
+
+			diskConns, err = args.FilesystemConnExtra(stateCtx, int(diskChannels))
 			if err != nil {
 				op.Done(err)
 				return err
@@ -10633,7 +11228,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 				targetResult = chTarget
 			}
 
-			err = d.migrateSendLive(ctx, pool, args.ClusterMoveSourceName, args.StoragePool, blockSize, filesystemConn, stateConn, stateConnExtra, volSourceArgs, respHeader.GetDirtyBitmaps(), &committed, targetResult)
+			err = d.migrateSendLive(ctx, pool, args.ClusterMoveSourceName, args.StoragePool, blockSize, filesystemConn, diskConns, stateConn, stateConnExtra, volSourceArgs, respHeader.GetDirtyBitmaps(), &committed, targetResult)
 			if err != nil {
 				return err
 			}
@@ -10688,7 +11283,7 @@ func (d *qemu) MigrateSend(args instance.MigrateSendArgs) error {
 
 			if !committed {
 				if migrateCtx.Err() != nil {
-					err = errors.New("Instance stopped during the live migration")
+					err = context.Cause(migrateCtx)
 				}
 
 				// The instance stays here, so its volatile config must be persisted again.
@@ -10748,7 +11343,9 @@ func (d *qemu) ephemeralSnapshotDir() (string, error) {
 // prepareEphemeralSnapshot sets up an overlay block device suitable for short lived operations.
 // When backed is true, the overlay is opened with the disk's current top node as its backing
 // node, as needed by copy-before-write overlays.
-func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, diskSize int64, backed bool, snapshotDir string) (string, string, func(), error) {
+// The overlay is limited to 20% of the disk size and 80% of the free space, onLimit runs once it grows past that.
+// The guest is paused until the overlay is gone should it reach 80% of the free space, right away without onLimit.
+func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, diskSize int64, backed bool, snapshotDir string, onLimit func()) (string, string, func(), error) {
 	snapshotDiskName := ephemeralSnapshotName(diskName)
 
 	// Create snapshot of the disk.
@@ -10820,13 +11417,22 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 
 	_ = snapFile.Close() // Don't prevent clean unmount when instance is stopped.
 
+	// The overlay file is already unlinked, so there is no point in flushing it to disk.
+	cache := map[string]any{
+		"direct":   false,
+		"no-flush": true,
+	}
+
 	blockDev := map[string]any{
 		"driver":    "qcow2",
 		"node-name": snapshotDiskName,
 		"read-only": false,
+		"cache":     cache,
 		"file": map[string]any{
-			"driver":   "file",
-			"filename": fmt.Sprintf("/dev/fdset/%d", info.ID),
+			"driver":    "file",
+			"node-name": ephemeralSnapshotFileName(snapshotDiskName),
+			"filename":  fmt.Sprintf("/dev/fdset/%d", info.ID),
+			"cache":     cache,
 		},
 	}
 
@@ -10849,6 +11455,28 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 		if err != nil {
 			d.logger.Error("Failed removing temporary snapshot disk device", logger.Ctx{"err": err})
 		}
+
+		d.overlayLimitRelease(monitor, snapshotDiskName)
+	}
+
+	// Have QEMU report the overlay growing past its limit rather than let it fill the host.
+	st, err := linux.StatVFS(snapshotDir)
+	if err != nil {
+		removeOverlay()
+		return "", "", nil, fmt.Errorf("Failed checking free space for temporary snapshot: %w", err)
+	}
+
+	// The threshold is an offset in the file, zero would disable it.
+	hardLimit := max(int64(st.Bavail)*int64(st.Bsize)/5*4, 1024*1024)
+
+	limit := hardLimit
+	if diskSize > 0 {
+		limit = min(limit, max(diskSize/5, 1024*1024))
+	}
+
+	err = d.overlayLimitSet(monitor, snapshotDiskName, limit, hardLimit, onLimit)
+	if err != nil {
+		d.logger.Warn("Failed limiting the size of the temporary storage snapshot", logger.Ctx{"overlay": snapshotDiskName, "err": err})
 	}
 
 	return snapshotDiskName, blockDevName, removeOverlay, nil
@@ -10857,6 +11485,11 @@ func (d *qemu) prepareEphemeralSnapshot(monitor *qmp.Monitor, diskName string, d
 // resumeGuest resumes a paused guest, leaving a guest that shut down to its stop hook.
 // A guest finishing a migration is left alone too as QEMU refuses to resume it.
 func (d *qemu) resumeGuest(monitor *qmp.Monitor) error {
+	// Running the guest would fill up the host, it gets resumed once the overlay is gone.
+	if d.overlayLimitPaused() {
+		return nil
+	}
+
 	status, err := monitor.Status()
 	if err != nil {
 		return err
@@ -10973,7 +11606,7 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 			time.Sleep(time.Second)
 		}
 
-		err = monitor.BlockCommit(overlayNode, "", "")
+		err = monitor.BlockCommit(overlayNode, "", "", true)
 		if err == nil {
 			break
 		}
@@ -10986,6 +11619,10 @@ func (d *qemu) mergeEphemeralSnapshot(monitor *qmp.Monitor, overlayNode string) 
 	}
 
 	err = monitor.RemoveBlockDevice(overlayNode)
+
+	// The guest's writes are back on its disk.
+	d.overlayLimitRelease(monitor, overlayNode)
+
 	if err != nil {
 		d.logger.Error("Failed removing temporary snapshot disk device", logger.Ctx{"err": err})
 		return err
@@ -11113,7 +11750,8 @@ func (d *qemu) RedirectDiskWrites(devNames []string) (func(), error) {
 	actions := make([]qmp.TransactionAction, 0, len(diskNames))
 
 	for i, diskName := range diskNames {
-		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSizes[i], false, snapshotDir)
+		// The volumes can't change before the merge, so the guest only gets paused when out of room.
+		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSizes[i], false, snapshotDir, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -11149,6 +11787,8 @@ func (d *qemu) RedirectDiskWrites(devNames []string) (func(), error) {
 
 // removeEphemeralOverlay tears down a copy-before-write overlay, cancelling its backup job first.
 func (d *qemu) removeEphemeralOverlay(monitor *qmp.Monitor, overlayNode string) error {
+	defer d.overlayLimitRelease(monitor, overlayNode)
+
 	// Cancel the copy-before-write job if it is still running.
 	err := monitor.BlockJobCancelWait(overlayNode)
 	if err != nil {
@@ -11170,7 +11810,12 @@ func (d *qemu) createEphemeralSnapshot(diskName string, diskSize int64, snapshot
 		return nil, err
 	}
 
-	snapshotDiskName, blockDevName, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSize, false, snapshotDir)
+	// The guest keeps running from the overlay, so give up on the migration when it runs out of room.
+	failMigration := func() {
+		d.liveMigrationFail(errors.New("Temporary storage snapshot reached its size limit"))
+	}
+
+	snapshotDiskName, blockDevName, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, diskName, diskSize, false, snapshotDir, failMigration)
 	if err != nil {
 		return nil, err
 	}
@@ -11494,7 +12139,7 @@ func (d *qemu) migrationHandOverRevertDevices() {
 
 // migrateSendLive performs live migration send process.
 // When targetResult is set, the guest is left paused once the target reports success rather than resumed.
-func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool, targetResult <-chan error) error {
+func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clusterMoveSourceName string, storagePool string, rootDiskSize int64, filesystemConn io.ReadWriteCloser, diskConns []io.ReadWriteCloser, stateConn io.ReadWriteCloser, stateConnExtra []io.ReadWriteCloser, volSourceArgs *localMigration.VolumeSourceArgs, dirtyBitmaps bool, committed *bool, targetResult <-chan error) error {
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return err
@@ -11755,6 +12400,37 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 		})
 	}
 
+	// With a connection each, the dependent volumes are synced while the guest runs too, leaving little for the pause.
+	var finalizeDiskTransfers []func() error
+	if len(diskConns) > 0 {
+		for i, vol := range volSourceArgs.DependentVolumes {
+			diskName := d.blockNodeName(linux.PathNameEncode(vol.DeviceName))
+
+			finalize, err := d.sendMigrationSnapshot(ctx, diskName, diskConns[i], false)
+			if err != nil {
+				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+			}
+
+			transferDone := false
+			reverter.Add(func() {
+				if !transferDone {
+					d.cancelMigrationSnapshot(monitor, diskName)
+				}
+			})
+
+			finalizeDiskTransfers = append(finalizeDiskTransfers, func() error {
+				err := finalize()
+				if err != nil {
+					return err
+				}
+
+				transferDone = true
+
+				return nil
+			})
+		}
+	}
+
 	d.logger.Debug("Stateful migration checkpoint send starting")
 
 	// Send checkpoint to QEMU process on target. This will pause the guest OS (if not already paused).
@@ -11843,21 +12519,47 @@ func (d *qemu) migrateSendLive(ctx context.Context, pool storagePools.Pool, clus
 
 	// Non-shared storage snapshot transfer finalization.
 	if !sameSharedStorage || dependentVolumeMove {
-		if finalizeRootTransfer != nil {
-			err = finalizeRootTransfer()
-			if err != nil {
-				return fmt.Errorf("Failed transferring root snapshot disk: %w", err)
-			}
+		// The guest is paused, so finish all mirrors at once.
+		var g errgroup.Group
 
-			rootTransferDone = true
+		if finalizeRootTransfer != nil {
+			g.Go(func() error {
+				err := finalizeRootTransfer()
+				if err != nil {
+					return fmt.Errorf("Failed transferring root snapshot disk: %w", err)
+				}
+
+				rootTransferDone = true
+
+				return nil
+			})
 		}
 
-		for _, vol := range volSourceArgs.DependentVolumes {
-			diskName := d.blockNodeName(linux.PathNameEncode(vol.DeviceName))
+		for _, finalize := range finalizeDiskTransfers {
+			g.Go(func() error {
+				err := finalize()
+				if err != nil {
+					return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+				}
 
-			_, err = d.sendMigrationSnapshot(ctx, diskName, filesystemConn, true)
-			if err != nil {
-				return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+				return nil
+			})
+		}
+
+		err = g.Wait()
+		if err != nil {
+			return err
+		}
+
+		// Without their own connections, the dependent volumes are synced one after another over the shared one.
+		if len(finalizeDiskTransfers) == 0 {
+			for _, vol := range volSourceArgs.DependentVolumes {
+				diskName := d.blockNodeName(linux.PathNameEncode(vol.DeviceName))
+
+				_, err = d.sendMigrationSnapshot(ctx, diskName, filesystemConn, true)
+				if err != nil {
+					return fmt.Errorf("Failed transferring snapshot disk: %w", err)
+				}
 			}
 		}
 
@@ -12142,6 +12844,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	poolInfo := pool.Driver().Info()
 	var useStateConn bool
 	var channels uint32
+	var diskChannels uint32
 	if args.Live && offerHeader.Criu != nil && *offerHeader.Criu == migration.CRIUType_VM_QEMU {
 		respHeader.Criu = migration.CRIUType_VM_QEMU.Enum()
 		useStateConn = true
@@ -12158,6 +12861,12 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		if offerHeader.GetDirtyBitmaps() {
 			respHeader.DirtyBitmaps = new(true)
 			d.migrationDirtyBitmaps = true
+		}
+
+		// Take a connection per dependent volume so the source can sync them all before the guest pauses.
+		if args.FilesystemConnExtra != nil && len(dependentVolumes) > 0 && len(dependentVolumes) <= int(min(offerHeader.GetDiskChannels(), localMigration.MaxExtraConns)) {
+			diskChannels = uint32(len(dependentVolumes))
+			respHeader.DiskChannels = &diskChannels
 		}
 	}
 
@@ -12190,6 +12899,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 	// Establish state transfer connection if needed.
 	var stateConn io.ReadWriteCloser
 	var stateConnExtra []io.ReadWriteCloser
+	var diskConns []io.ReadWriteCloser
 	if args.Live && useStateConn {
 		// Negotiation can take a while on a busy server, so the state connections get their own timeout.
 		stateCtx, stateCancel := context.WithTimeout(context.Background(), time.Second*10)
@@ -12202,6 +12912,13 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 
 		if channels > 0 {
 			stateConnExtra, err = args.StateConnExtra(stateCtx, int(channels))
+			if err != nil {
+				return err
+			}
+		}
+
+		if diskChannels > 0 {
+			diskConns, err = args.FilesystemConnExtra(stateCtx, int(diskChannels))
 			if err != nil {
 				return err
 			}
@@ -12353,6 +13070,10 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			StoragePool:           args.StoragePool,
 			SharedStorage:         sharedStorage,
 			DependentVolumes:      dependentVolumes,
+			AllowDependentVolumes: args.AllowDependentVolumes,
+			AllowBaseImage:        args.AllowBaseImage,
+
+			DependentVolumeCreated: args.DependentVolumeCreated,
 		}
 
 		// At this point we have already figured out the parent instances's root
@@ -12431,6 +13152,10 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 			}
 		}
 
+		// Get the function undoing the creation of the dependent volumes.
+		var dependentVolumesCleanup func()
+		volTargetArgs.DependentVolumesHook = func(cleanup func()) { dependentVolumesCleanup = cleanup }
+
 		err = withMigrationAttemptGuard(args.MigrationAttemptGuard, "before storage receive", func() error {
 			return withSharedStorageMigrationTargetProtection(sharedStorage, pool.Driver().Info().Name, d.VolatileSet, func() error {
 				return claimSharedStorageMigrationTarget(sharedStorage, filesystemConn, args.MigrationAttemptGuard, func() error {
@@ -12468,8 +13193,8 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		}
 
 		// Delete the dependent volumes created above on error, a refresh reuses existing ones.
-		if !volTargetArgs.Refresh && len(dependentVolumes) > 0 {
-			reverter.Add(func() { storagePools.DeleteDependentVolumes(d.state, storageProjectName, dependentVolumes) })
+		if !volTargetArgs.Refresh && dependentVolumesCleanup != nil {
+			reverter.Add(dependentVolumesCleanup)
 		}
 
 		// Notify the dependent block disks that they're going to be accessed from another system.
@@ -12562,6 +13287,7 @@ func (d *qemu) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				}
 
 				d.migrationReceiveStateExtra = stateConnExtra
+				d.migrationReceiveDiskConns = diskConns
 				d.migrationReceiveCtx = ctx
 
 				d.disksToMigrate = append(d.disksToMigrate, dependentVolumes...)
@@ -13447,7 +14173,10 @@ func (d *qemu) agentGetState() (*api.InstanceState, error) {
 
 // IsRunning returns whether or not the instance is running.
 func (d *qemu) IsRunning() bool {
-	return d.isRunningStatusCode(d.statusCode())
+	statusCode := d.statusCode()
+
+	// The QEMU process still exists in Error status, only a forced stop gets rid of it.
+	return d.isRunningStatusCode(statusCode) || d.isErrorStatusCode(statusCode)
 }
 
 // IsFrozen returns whether the instance frozen or not.
@@ -13891,7 +14620,31 @@ func (d *qemu) UpdateBackupFile() error {
 	return pool.UpdateInstanceBackupFile(d, true, nil)
 }
 
+// devIncusEventMessage returns the part of the event the guest may receive or nil if it may not receive any.
+func (d *qemu) devIncusEventMessage(eventType string, eventMessage map[string]any) map[string]any {
+	if !util.IsFalse(d.expandedConfig["security.guestapi"]) {
+		return eventMessage
+	}
+
+	// The agent needs to know about path based disks regardless of the guest API, to handle their mounts.
+	dev, ok := eventMessage["config"].(deviceConfig.Device)
+	if eventType != "device" || !ok || dev["type"] != "disk" || dev["path"] == "" {
+		return nil
+	}
+
+	return map[string]any{
+		"action": eventMessage["action"],
+		"name":   eventMessage["name"],
+		"config": deviceConfig.Device{"type": dev["type"], "path": dev["path"]},
+	}
+}
+
 func (d *qemu) devIncusEventSend(eventType string, eventMessage map[string]any) error {
+	eventMessage = d.devIncusEventMessage(eventType, eventMessage)
+	if eventMessage == nil {
+		return nil
+	}
+
 	event := jmap.Map{}
 	event["type"] = eventType
 	event["timestamp"] = time.Now()
@@ -14158,25 +14911,26 @@ func (d *qemu) checkFeatures(hostArch int, qemuPath string) (map[string]any, err
 			features["sme"] = struct{}{} // codespell:ignore sme
 		}
 
-		// Check if SEV/SEV-ES are enabled
-		sev, err := os.ReadFile("/sys/module/kvm_amd/parameters/sev")
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		} else if strings.TrimSpace(string(sev)) == "Y" {
-			// Host supports SEV, check if QEMU supports it as well.
+		// Check which SEV guest types can be created (KVM_CAP_VM_TYPES).
+		vmTypes, err := linux.KVMCheckExtension(235)
+		if err != nil {
+			logger.Debug("Failed querying SEV support during VM feature check", logger.Ctx{"err": err})
+		} else if vmTypes&(1<<2) != 0 {
+			// Host supports SEV (KVM_X86_SEV_VM), check if QEMU supports it as well.
 			capabilities, err := monitor.SEVCapabilities()
 			if err != nil {
 				logger.Debug("Failed querying SEV capability during VM feature check", logger.Ctx{"err": err})
 			} else {
 				features["sev"] = capabilities
 
-				// If SEV is enabled on host and supported by QEMU,
-				// check if the SEV-ES extension is enabled.
-				sevES, err := os.ReadFile("/sys/module/kvm_amd/parameters/sev_es")
-				if err != nil {
-					logger.Debug("Failed querying SEV-ES capability during VM feature check", logger.Ctx{"err": err})
-				} else if strings.TrimSpace(string(sevES)) == "Y" {
+				// Check for SEV-ES (KVM_X86_SEV_ES_VM).
+				if vmTypes&(1<<3) != 0 {
 					features["sev-es"] = struct{}{}
+				}
+
+				// Check for SEV-SNP (KVM_X86_SNP_VM).
+				if vmTypes&(1<<4) != 0 {
+					features["sev-snp"] = struct{}{}
 				}
 			}
 		}
@@ -14279,6 +15033,7 @@ func (d *qemu) version() (*version.DottedVersion, error) {
 // Metrics returns the metrics set for the instance.
 func (d *qemu) Metrics() (*metrics.MetricSet, error) {
 	if !d.IsRunning() {
+		qemuAgentWaitClear(d.id)
 		return nil, ErrInstanceIsStopped
 	}
 
@@ -14288,11 +15043,19 @@ func (d *qemu) Metrics() (*metrics.MetricSet, error) {
 			// Only fall back to host side data when the agent isn't running, mixing sources for the same
 			// VM would make the guest counters jump around and read as resets.
 			if errors.Is(err, errQemuAgentOffline) || isMonitorGoneError(err) {
+				// After a live migration or daemon restart the agent reports again shortly, so skip the VM
+				// meanwhile rather than switch to host side counters, which restart from zero in a new QEMU.
+				if errors.Is(err, errQemuAgentOffline) && d.agentMetricsPending() {
+					return nil, ErrInstanceMetricsPending
+				}
+
 				return d.getQemuMetricsOrStopped()
 			}
 
 			return nil, fmt.Errorf("Could not get VM metrics from agent: %w", err)
 		}
+
+		qemuAgentWaitClear(d.id)
 
 		return agentMetrics, nil
 	}
@@ -14345,12 +15108,7 @@ func (d *qemu) getAgentMetrics() (*metrics.MetricSet, error) {
 		return nil, err
 	}
 
-	metricSet, err := metrics.MetricSetFromAPI(&m, map[string]string{"project": d.project.Name, "name": d.name, "type": instancetype.VM.String()})
-	if err != nil {
-		return nil, err
-	}
-
-	return metricSet, nil
+	return d.metricSetFromAPI(&m)
 }
 
 func (d *qemu) getNetworkState() (map[string]api.InstanceStateNetwork, error) {
@@ -14530,9 +15288,9 @@ func (d *qemu) setCPUs(monitor *qmp.Monitor, count int) error {
 	// The reserved CPUs includes both the hotplugged CPUs as well as the fixed one.
 	totalReservedCPUs := len(hotpluggedCPUs) + 1
 
-	// Nothing to do as the count matches the already reserved CPUs.
+	// Nothing to hotplug as the count matches the already reserved CPUs.
 	if count == totalReservedCPUs {
-		return nil
+		return d.postCPUHotplug(monitor)
 	}
 
 	reverter := revert.New()
@@ -14608,6 +15366,42 @@ func (d *qemu) setCPUs(monitor *qmp.Monitor, count int) error {
 			})
 		}
 
+		// The removal is only a request to the guest, so poll until the vCPUs are gone.
+		attempts := 0
+		for {
+			cpus, err = monitor.QueryHotpluggableCPUs()
+			if err != nil {
+				return err
+			}
+
+			remainingCPUs := 1
+			for _, cpu := range cpus {
+				if strings.HasPrefix(cpu.QOMPath, "/machine/peripheral") {
+					remainingCPUs++
+				}
+			}
+
+			if remainingCPUs <= count {
+				break
+			}
+
+			// Allow 5 seconds since the guest last released a vCPU.
+			if remainingCPUs < totalReservedCPUs {
+				totalReservedCPUs = remainingCPUs
+				attempts = 0
+			}
+
+			if attempts >= 10 {
+				// A removal request can't be taken back, so leave the released vCPUs alone.
+				reverter.Success()
+
+				return fmt.Errorf("Failed setting CPUs to %d (currently %d) as the guest didn't release them", count, remainingCPUs)
+			}
+
+			attempts++
+			time.Sleep(500 * time.Millisecond)
+		}
+
 		// QEMU doesn't immediately remove the thread from the vCPU list.
 		// Wait a second to allow the thread to fully exit and disappear from the vCPU list.
 		time.Sleep(time.Second)
@@ -14665,7 +15459,21 @@ func (d *qemu) resetSupportThreadsAffinity(monitor *qmp.Monitor, pid int) error 
 	return nil
 }
 
+// sevEncryptedState returns whether the CPU state of the VM is encrypted (AMD SEV-ES or SEV-SNP).
+func (d *qemu) sevEncryptedState() bool {
+	if !util.IsTrue(d.expandedConfig["security.sev"]) {
+		return false
+	}
+
+	return util.IsTrue(d.expandedConfig["security.sev.policy.es"]) || util.IsTrue(d.expandedConfig["security.sev.policy.snp"])
+}
+
 func (d *qemu) architectureSupportsCPUHotplug() bool {
+	// CPUs can't be added once the CPU state is encrypted.
+	if d.sevEncryptedState() {
+		return false
+	}
+
 	// Check supported features.
 	info := DriverStatuses()[instancetype.VM].Info
 	_, found := info.Features["cpu_hotplug"]
@@ -15111,7 +15919,7 @@ func (d *qemu) CreateQcow2Snapshot(devPath string, devName string, snapshotName 
 		return fmt.Errorf("Failed taking storage snapshot: %w", err)
 	}
 
-	reverter.Add(func() { _ = monitor.BlockCommit(nextOverlayName, "", "") })
+	reverter.Add(func() { _ = monitor.BlockCommit(nextOverlayName, "", "", false) })
 
 	// Update metadata of the backing file.
 	// Use the Qcow2Rebase method when performing stateful snapshots.
@@ -15215,7 +16023,7 @@ func (d *qemu) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFil
 		return err
 	}
 
-	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName)
+	err = monitor.BlockCommit(rootDevName, snapChildDevName, snapDevName, false)
 	if err != nil {
 		return err
 	}
@@ -15588,7 +16396,8 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 
 	overlayNode := ""
 
-	disconnect := func() {
+	// Also runs when the overlay runs out of room.
+	disconnect := sync.OnceFunc(func() {
 		d.logger.Debug("User requested NBD server stopped")
 		_ = nbdConn.Close()
 		_ = monitor.NBDServerStop()
@@ -15599,7 +16408,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 				d.logger.Error("Failed removing temporary snapshot overlay", logger.Ctx{"overlay": overlayNode, "err": err})
 			}
 		}
-	}
+	})
 
 	reverter.Add(disconnect)
 
@@ -15636,7 +16445,7 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 			return nil, nil, err
 		}
 
-		snapNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, snapshotDir)
+		snapNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, blockExport, volSize, true, snapshotDir, disconnect)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot: %w", err)
 		}
@@ -15661,6 +16470,9 @@ func (d *qemu) ConnectNBD(diskName string, volSize int64, writable bool) (net.Co
 	return nbdConn, cleanup, nil
 }
 
+// nbdSessionMaxConnections bounds an NBD session (QEMU buffers up to 512MiB of reads per connection).
+const nbdSessionMaxConnections = 16
+
 // nbdSession tracks a running NBD session and its active connections.
 type nbdSession struct {
 	connections int
@@ -15677,15 +16489,33 @@ var (
 // when no connections are left.
 func (d *qemu) releaseNBDSession() {
 	nbdSessionsMu.Lock()
-	defer nbdSessionsMu.Unlock()
 
 	session := nbdSessions[d.id]
 	if session == nil {
+		nbdSessionsMu.Unlock()
 		return
 	}
 
 	session.connections--
 	if session.connections > 0 {
+		nbdSessionsMu.Unlock()
+		return
+	}
+
+	delete(nbdSessions, d.id)
+	nbdSessionsMu.Unlock()
+
+	// Stop without the shared lock as QEMU can be slow to respond.
+	session.stop()
+}
+
+// stopNBDSession stops the instance's NBD session whatever connections it has left.
+func (d *qemu) stopNBDSession() {
+	nbdSessionsMu.Lock()
+	defer nbdSessionsMu.Unlock()
+
+	session := nbdSessions[d.id]
+	if session == nil {
 		return
 	}
 
@@ -15710,6 +16540,11 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		if session == nil {
 			nbdSessionsMu.Unlock()
 			return nil, nil, api.StatusErrorf(http.StatusBadRequest, "No NBD session is currently active")
+		}
+
+		if session.connections >= nbdSessionMaxConnections {
+			nbdSessionsMu.Unlock()
+			return nil, nil, api.StatusErrorf(http.StatusConflict, "Too many connections to the NBD session")
 		}
 
 		conn, err := net.Dial("unix", d.nbdPath())
@@ -15782,6 +16617,12 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 	// Export the disks in a stable order.
 	sort.Strings(deviceNames)
 
+	// A live migration uses the same overlay and job names, those aren't leftovers.
+	op := operationlock.Get(d.Project().Name, d.Name())
+	if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
+		return nil, nil, api.StatusErrorf(http.StatusConflict, "The instance is being migrated")
+	}
+
 	// Recover any overlay left behind by a previously failed teardown so the
 	// disks can be snapshotted and exported again.
 	for _, devName := range deviceNames {
@@ -15803,7 +16644,8 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 		}
 	}
 
-	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), 0)
+	// Have QEMU enforce the connection limit too.
+	nbdConn, err := monitor.NBDServerStart(d.nbdPath(), nbdSessionMaxConnections)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Failed starting NBD server: %w", err)
 	}
@@ -15861,7 +16703,7 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 			return nil, nil, err
 		}
 
-		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, snapshotDir)
+		overlayNode, baseNode, removeOverlay, err := d.prepareEphemeralSnapshot(monitor, nodeName, 0, true, snapshotDir, d.stopNBDSession)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Failed creating temporary snapshot for %q: %w", devName, err)
 		}
@@ -15919,8 +16761,79 @@ func (d *qemu) ConnectNBDAllDisks(reuse bool) (net.Conn, func(), error) {
 	return nbdConn, d.releaseNBDSession, nil
 }
 
+// qemuMetadataImageMaxSize returns the largest metadata image expected for a disk of the given size.
+// It covers the qcow2 structures of a disk carrying the maximum number of bitmaps at the smallest
+// granularity, each counted twice as QEMU writes the new copy of a bitmap before freeing the old one.
+func qemuMetadataImageMaxSize(diskSize int64) int64 {
+	const clusterSize = int64(qemuMetadataImageClusterSize)
+
+	clusters := func(length int64) int64 {
+		return max(1, (length+clusterSize-1)/clusterSize)
+	}
+
+	// L2 tables hold 8 byte entries each mapping one cluster, the L1 table 8 bytes per L2 table.
+	l2 := clusters(clusters(diskSize) * 8)
+	l1 := clusters(l2 * 8)
+
+	// A bitmap takes one bit per granule, plus a table of 8 bytes per data cluster.
+	bitmapData := clusters(((diskSize+qemuBitmapMinGranularity-1)/qemuBitmapMinGranularity + 7) / 8)
+	bitmaps := 2 * qemuBitmapMaxPerDisk * (bitmapData + clusters(bitmapData*8))
+
+	// A bitmap directory entry is 24 bytes followed by a name of up to 1023 bytes, padded to 8 bytes.
+	directory := 2 * clusters(qemuBitmapMaxPerDisk*1048)
+
+	// Header, tables, bitmaps and bitmap directories.
+	total := 1 + l1 + l2 + bitmaps + directory
+
+	// Refcount blocks hold a 2 byte entry per cluster (themselves included), the refcount table 8 bytes per block.
+	refcountBlocks := clusters(total*2) + 1
+	total += refcountBlocks + clusters(refcountBlocks*8)
+
+	// Leave a 25% margin for clusters QEMU allocates in a different order than assumed here.
+	size := total * clusterSize
+	size += size / 4
+
+	return max(size, qemuMetadataImageMinMaxSize)
+}
+
+// qemuBitmapCheckLimits checks that a new dirty bitmap keeps a disk within the memory QEMU may spend on bitmaps.
+func qemuBitmapCheckLimits(devName string, granularity int, existing int) error {
+	if granularity > 0 && granularity < qemuBitmapMinGranularity {
+		return api.StatusErrorf(http.StatusBadRequest, "Bitmap granularity must be at least %d bytes", qemuBitmapMinGranularity)
+	}
+
+	if existing >= qemuBitmapMaxPerDisk {
+		return api.StatusErrorf(http.StatusBadRequest, "Too many bitmaps on disk %q (limit is %d)", devName, qemuBitmapMaxPerDisk)
+	}
+
+	return nil
+}
+
+// qemuBitmapCheckExisting checks the dirty bitmaps of an existing image against the limits.
+func qemuBitmapCheckExisting(bitmaps []storageDrivers.Bitmap) error {
+	if len(bitmaps) > qemuBitmapMaxPerDisk {
+		return fmt.Errorf("Too many bitmaps (%d, limit is %d)", len(bitmaps), qemuBitmapMaxPerDisk)
+	}
+
+	for _, bitmap := range bitmaps {
+		if bitmap.Granularity < qemuBitmapMinGranularity {
+			return fmt.Errorf("Bitmap %q has a granularity below %d bytes", bitmap.Name, qemuBitmapMinGranularity)
+		}
+	}
+
+	return nil
+}
+
 // CreateBitmap creates a dirty bitmap.
 func (d *qemu) CreateBitmap(deviceNames []string, data api.StorageVolumeBitmapsPost) error {
+	// Lock to keep concurrent requests from going past the per-disk limit.
+	unlock, err := locking.Lock(context.TODO(), fmt.Sprintf("instance_bitmaps_%d", d.id))
+	if err != nil {
+		return err
+	}
+
+	defer unlock()
+
 	monitor, err := d.qmpConnect()
 	if err != nil {
 		return err
@@ -15936,7 +16849,19 @@ func (d *qemu) CreateBitmap(deviceNames []string, data api.StorageVolumeBitmapsP
 			return fmt.Errorf("Failed fetching disk chain: %w", err)
 		}
 
-		blockNames = append(blockNames, blockDevs[len(blockDevs)-1])
+		blockName := blockDevs[len(blockDevs)-1]
+
+		bitmaps, err := monitor.BlockNodeDirtyBitmaps(blockName)
+		if err != nil {
+			return fmt.Errorf("Failed fetching bitmaps for %q: %w", devName, err)
+		}
+
+		err = qemuBitmapCheckLimits(devName, data.Granularity, len(bitmaps))
+		if err != nil {
+			return err
+		}
+
+		blockNames = append(blockNames, blockName)
 	}
 
 	err = monitor.AddDirtyBitmap(blockNames, data.Name, data.Granularity, data.Persistent, data.Disabled)
@@ -16354,6 +17279,24 @@ func (d *qemu) ResetNVRAM() error {
 	return d.setupNvram()
 }
 
+// DiscardBitmaps removes the metadata images of a stopped instance along with the dirty bitmaps they hold.
+func (d *qemu) DiscardBitmaps() error {
+	// Mount the instance's config volume.
+	_, err := d.mount()
+	if err != nil {
+		return err
+	}
+
+	defer logger.WarnOnError(d.unmount, "Failed to unmount instance")
+
+	err = os.RemoveAll(d.imageMetadataDir())
+	if err != nil {
+		return err
+	}
+
+	return os.RemoveAll(d.localImageMetadataDir())
+}
+
 // hasVFIOMigration returns whether the instance features live-migratable VFIO devices.
 func (d *qemu) hasVFIOMigration() bool {
 	if !d.CanLiveMigrate() {
@@ -16378,4 +17321,43 @@ func (d *qemu) hasVFIOMigration() bool {
 	}
 
 	return false
+}
+
+// checkIOMMUNeighbors checks that the passed device configuration is compatible with VFIO
+// passthrough.
+func checkIOMMUNeighbors(devConfs ...*deviceConfig.RunConfig) error {
+	for _, runConf := range devConfs {
+		items := runConf.PCIDevice
+		if len(items) == 0 {
+			items = runConf.NetworkInterface
+		}
+
+		var slot, group, vhostVDPAPath string
+		for _, item := range items {
+			switch item.Key {
+			case "pciSlotName":
+				slot = item.Value
+			case "pciIOMMUGroup":
+				group = item.Value
+			case "vhostVDPAPath":
+				vhostVDPAPath = item.Value
+			}
+		}
+
+		if slot == "" || vhostVDPAPath != "" {
+			continue
+		}
+
+		id, err := strconv.ParseUint(group, 10, 64)
+		if err != nil {
+			return fmt.Errorf("Invalid IOMMU group for PCI device %q: %w", slot, err)
+		}
+
+		err = pcidev.CheckIOMMUNeighbors(id, slot)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

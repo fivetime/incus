@@ -5,6 +5,7 @@ package main
 #define _GNU_SOURCE 1
 #endif
 #include <fcntl.h>
+#include <grp.h>
 #include <libgen.h>
 #include <limits.h>
 #include <linux/nsfs.h>
@@ -43,11 +44,13 @@ package main
 #include "../../shared/cgo/macro.h"
 #include "../../shared/cgo/memory_utils.h"
 #include "../../shared/cgo/mount_utils.h"
+#include "../../shared/cgo/process_utils.h"
 #include "../../shared/cgo/syscall_numbers.h"
 #include "../../shared/cgo/syscall_wrappers.h"
 
 extern char* advance_arg(bool required);
 extern void attach_userns_fd(int ns_fd);
+extern int in_same_namespace(pid_t pid1, int ns_fd_pid2, const char *ns);
 extern int pidfd_nsfd(int pidfd, pid_t pid);
 extern int preserve_ns(pid_t pid, int ns_fd, const char *ns);
 extern bool change_namespaces(int pidfd, int nsfd, unsigned int flags);
@@ -115,104 +118,6 @@ static bool reacquire_basic_creds(int pidfd, int ns_fd,
 	return true;
 }
 
-#ifndef CGROUP2_SUPER_MAGIC
-#define CGROUP2_SUPER_MAGIC 0x63677270
-#endif
-
-// The FUSE server of an intercepted mount is the instance's process, but it
-// is forked from the daemon and would stay in the daemon's cgroup, outside
-// the instance's memory, CPU and process limits. This opens cgroup.procs of
-// the cgroup the caller is in, which is where the server would be had the
-// caller started it itself. It is opened here, as the daemon: the kernel
-// checks a later write against the opener's credentials, so the server can
-// still join after it has taken on the caller's.
-//
-// Returns -EBADF on a host without a unified cgroup hierarchy, where the
-// server stays where it was. Any other failure is fatal: the mount is
-// refused rather than served from outside the instance's limits.
-static int open_caller_cgroup_procs(pid_t pid)
-{
-	__do_fclose FILE *f = NULL;
-	__do_free char *line = NULL;
-	size_t size = 0;
-	char path[PATH_MAX];
-	struct statfs sfs;
-	int fd, ret;
-
-	if (statfs("/sys/fs/cgroup", &sfs) < 0 || sfs.f_type != CGROUP2_SUPER_MAGIC)
-		return -EBADF;
-
-	snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
-	f = fopen(path, "re");
-	if (!f)
-		die("error: failed to read the caller's cgroup");
-
-	while (getline(&line, &size, f) > 0) {
-		if (strncmp(line, "0::/", 4) != 0)
-			continue;
-
-		line[strcspn(line, "\n")] = '\0';
-
-		// A path outside the daemon's cgroup namespace can't be
-		// resolved under /sys/fs/cgroup.
-		if (strstr(line, "/../") || strncmp(line + 3, "/..", 4) == 0)
-			die_errno(EXDEV, "error: caller's cgroup is outside the daemon's cgroup namespace");
-
-		ret = snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cgroup.procs", line + 3);
-		if (ret < 0 || (size_t)ret >= sizeof(path))
-			die_errno(ENAMETOOLONG, "error: caller's cgroup path is too long");
-
-		fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-		if (fd < 0)
-			die("error: failed to open the caller's cgroup");
-
-		if (fstatfs(fd, &sfs) < 0 || sfs.f_type != CGROUP2_SUPER_MAGIC)
-			die_errno(EINVAL, "error: caller's cgroup is not on the unified hierarchy");
-
-		return fd;
-	}
-
-	die_errno(ENOENT, "error: caller has no unified cgroup");
-}
-
-// Moves the calling process into the cgroup opened above.
-static bool join_caller_cgroup(int cgroup_procs_fd)
-{
-	if (cgroup_procs_fd < 0)
-		return true;
-
-	return write(cgroup_procs_fd, "0", 1) == 1;
-}
-
-// The FUSE server of an intercepted mount runs a binary of the instance on
-// its behalf, as if the caller had started it. Besides the user, PID and
-// mount namespaces it must therefore be in the caller's network, IPC, UTS and
-// cgroup namespaces: left in the daemon's, it would reach the host's network
-// without passing the instance's interfaces and their filtering. Called as
-// the daemon, before the user namespace changes. A server that can't be
-// placed there isn't started.
-static void join_caller_namespaces(int pidfd, int ns_fd)
-{
-	if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP))
-		die("error: failed to move the FUSE helper into the caller's namespaces");
-}
-
-// Gives the calling process the resource limits of the process that called
-// mount(), in place of the daemon's. Called as the daemon, which may raise
-// as well as lower them.
-static void take_caller_rlimits(pid_t pid)
-{
-	struct rlimit lim;
-
-	for (int resource = 0; resource < RLIM_NLIMITS; resource++) {
-		if (prlimit(pid, resource, NULL, &lim) < 0)
-			die("error: failed to read the caller's resource limits");
-
-		if (setrlimit(resource, &lim) < 0)
-			die("error: failed to apply the caller's resource limits");
-	}
-}
-
 static bool acquire_final_creds(pid_t pid, uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
 {
 	int ret;
@@ -264,11 +169,129 @@ static bool acquire_final_creds(pid_t pid, uid_t uid, gid_t gid, uid_t fsuid, gi
 	return true;
 }
 
+// Returns the caller's user namespace or -EINVAL if it is our own.
+// This needs our own /proc so has to come before acquire_basic_creds().
+static int caller_userns(int ns_fd)
+{
+	int userns_fd;
+
+	userns_fd = in_same_namespace(getpid(), ns_fd, "user");
+	if (userns_fd < 0 && userns_fd != -EINVAL) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	return userns_fd;
+}
+
+// Take on the caller's IDs and its capabilities within its own user namespace.
+// There is no way back from this, so it's only for use in a child process.
+static bool acquire_caller_creds(cap_t caps, int userns_fd, uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
+{
+	cap_t caps_self;
+
+	caps_self = cap_get_proc();
+	if (!caps || !caps_self)
+		return false;
+
+	// Our own supplementary groups mustn't grant the caller anything.
+	if (setgroups(0, NULL) || setegid(gid) || seteuid(uid))
+		return false;
+
+	// Re-raise what seteuid() dropped so we can attach to the user namespace.
+	if (cap_set_proc(caps_self))
+		return false;
+
+	setfsgid(fsgid);
+	setfsuid(fsuid);
+	if (setfsgid(-1) != fsgid || setfsuid(-1) != fsuid)
+		return false;
+
+	if (userns_fd >= 0 && setns(userns_fd, CLONE_NEWUSER))
+		return false;
+
+	if (cap_set_proc(caps))
+		return false;
+
+	return true;
+}
+
+// The caller's capabilities only cover what its user namespace owns, whereas
+// acquire_final_creds() raises them in ours where they cover everything.
+// So first have the kernel check, as the caller, that it has @mode access to @fd.
+static bool caller_may_access(pid_t pid, int userns_fd, int fd, int mode,
+			      uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
+{
+	pid_t pid_check;
+
+	pid_check = fork();
+	if (pid_check < 0) {
+		fprintf(stderr, "%d", ENOANO);
+		return false;
+	}
+
+	if (pid_check == 0) {
+		if (!acquire_caller_creds(cap_get_pid(pid), userns_fd, uid, gid, fsuid, fsgid)) {
+			fprintf(stderr, "%d", ENOANO);
+			_exit(EXIT_FAILURE);
+		}
+
+		if (incus_faccessat2(fd, "", mode, AT_EACCESS | AT_EMPTY_PATH)) {
+			fprintf(stderr, "%d", errno);
+			_exit(EXIT_FAILURE);
+		}
+
+		_exit(EXIT_SUCCESS);
+	}
+
+	return wait_for_pid(pid_check) == 0;
+}
+
+// Same for mount(), the caller must be privileged over its mount namespace.
+static bool caller_may_mount(pid_t pid, int ns_fd, int userns_fd,
+			     uid_t uid, gid_t gid, uid_t fsuid, gid_t fsgid)
+{
+	pid_t pid_check;
+
+	pid_check = fork();
+	if (pid_check < 0)
+		return false;
+
+	if (pid_check == 0) {
+		__do_close int mntns_fd = -EBADF;
+		cap_value_t cap = CAP_SYS_CHROOT;
+		cap_t caps;
+
+		// The caller's own credentials may not be enough to open this.
+		mntns_fd = preserve_ns(-ESRCH, ns_fd, "mnt");
+		if (mntns_fd < 0)
+			_exit(EXIT_FAILURE);
+
+		// Attaching to a mount namespace has the same requirement as mount(),
+		// plus CAP_SYS_CHROOT which the caller doesn't need for mount().
+		caps = cap_get_pid(pid);
+		if (!caps ||
+		    cap_set_flag(caps, CAP_PERMITTED, 1, &cap, CAP_SET) ||
+		    cap_set_flag(caps, CAP_EFFECTIVE, 1, &cap, CAP_SET))
+			_exit(EXIT_FAILURE);
+
+		if (!acquire_caller_creds(caps, userns_fd, uid, gid, fsuid, fsgid))
+			_exit(EXIT_FAILURE);
+
+		if (setns(mntns_fd, CLONE_NEWNS))
+			_exit(EXIT_FAILURE);
+
+		_exit(EXIT_SUCCESS);
+	}
+
+	return wait_for_pid(pid_check) == 0;
+}
+
 // Expects command line to be in the form:
 // <PID> <root-uid> <root-gid> <path> <mode> <dev>
 static void mknod_emulate(void)
 {
-	__do_close int target_dir_fd = -EBADF, pidfd = -EBADF, ns_fd = -EBADF;
+	__do_close int target_dir_fd = -EBADF, pidfd = -EBADF, ns_fd = -EBADF, userns_fd = -EBADF;
 	char *target = NULL, *target_dir = NULL, *target_base = NULL;
 	int ret;
 	char path[PATH_MAX];
@@ -293,6 +316,8 @@ static void mknod_emulate(void)
 	fsuid = atoi(advance_arg(true));
 	fsgid = atoi(advance_arg(true));
 
+	userns_fd = caller_userns(ns_fd);
+
 	if (!acquire_basic_creds(pid, pidfd, ns_fd, NULL, NULL)) {
 		fprintf(stderr, "%d", ENOANO);
 		_exit(EXIT_FAILURE);
@@ -310,6 +335,10 @@ static void mknod_emulate(void)
 		fprintf(stderr, "%d", ENOANO);
 		_exit(EXIT_FAILURE);
 	}
+
+	// The caller itself must be allowed to create entries in the directory.
+	if (!caller_may_access(pid, userns_fd, target_dir_fd, W_OK | X_OK, uid, gid, fsuid, fsgid))
+		_exit(EXIT_FAILURE);
 
 	if (!acquire_final_creds(pid, uid, gid, fsuid, fsgid)) {
 		fprintf(stderr, "%d", ENOANO);
@@ -377,11 +406,11 @@ static bool change_creds(int pidfd, int ns_fd, cap_t caps, uid_t nsuid, gid_t ns
 
 static void setxattr_emulate(void)
 {
-	__do_close int ns_fd = -EBADF, pidfd = -EBADF, target_fd = -EBADF;
+	__do_close int ns_fd = -EBADF, pidfd = -EBADF, target_fd = -EBADF, userns_fd = -EBADF;
 	int flags = 0;
 	char *name, *target;
-	uid_t nsfsuid, nsuid;
-	gid_t nsfsgid, nsgid;
+	uid_t nsfsuid, nsuid, fsuid, uid;
+	gid_t nsfsgid, nsgid, fsgid, gid;
 	pid_t pid = 0;
 	cap_t caps;
 	cap_flag_value_t flag;
@@ -394,6 +423,10 @@ static void setxattr_emulate(void)
 	ns_fd = pidfd_nsfd(pidfd, pid);
 	if (ns_fd < 0)
 		_exit(EXIT_FAILURE);
+	uid = atoi(advance_arg(true));
+	gid = atoi(advance_arg(true));
+	fsuid = atoi(advance_arg(true));
+	fsgid = atoi(advance_arg(true));
 	nsuid = atoi(advance_arg(true));
 	nsgid = atoi(advance_arg(true));
 	nsfsuid = atoi(advance_arg(true));
@@ -404,6 +437,8 @@ static void setxattr_emulate(void)
 	whiteout = atoi(advance_arg(true));
 	size = atoi(advance_arg(true));
 	data = advance_arg(true);
+
+	userns_fd = caller_userns(ns_fd);
 
 	if (!acquire_basic_creds(pid, pidfd, ns_fd, NULL, NULL)) {
 		fprintf(stderr, "%d", ENOANO);
@@ -433,6 +468,10 @@ static void setxattr_emulate(void)
 			fprintf(stderr, "%d", EPERM);
 			_exit(EXIT_FAILURE);
 		}
+
+		// The xattr gets set as real root, so the caller must have write access.
+		if (!caller_may_access(pid, userns_fd, target_fd, W_OK, uid, gid, fsuid, fsgid))
+			_exit(EXIT_FAILURE);
 	}
 
 	if (whiteout == 1) {
@@ -451,6 +490,218 @@ static void setxattr_emulate(void)
 			_exit(EXIT_FAILURE);
 		}
 	}
+}
+
+static bool incus_cap_is_set(cap_t caps, cap_value_t cap, cap_flag_t flag)
+{
+	int ret;
+	cap_flag_value_t flagval;
+
+	ret = cap_get_flag(caps, cap, flag, &flagval);
+	if (ret < 0)
+		return false;
+
+	return flagval == CAP_SET;
+}
+
+// Reads a small /proc file.
+static bool read_proc_file(const char *path, char *buf, size_t len)
+{
+	__do_close int fd = -EBADF;
+	ssize_t n;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+
+	n = read(fd, buf, len - 1);
+	if (n < 0)
+		return false;
+
+	buf[n] = '\0';
+
+	return true;
+}
+
+static bool write_proc_file(const char *path, const char *value)
+{
+	__do_close int fd = -EBADF;
+	ssize_t len = strlen(value);
+
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+
+	return write(fd, value, len) == len;
+}
+
+// Move into the cgroups of the caller.
+static bool join_caller_cgroups(pid_t pid)
+{
+	char path[PATH_MAX], line[PATH_MAX];
+	bool ok = true;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
+	f = fopen(path, "re");
+	if (!f)
+		return false;
+
+	while (ok && fgets(line, sizeof(line), f)) {
+		char *controllers, *cgroup, *eol;
+		bool unified;
+		int ret;
+
+		// Lines are in the form <ID>:<controllers>:<path>.
+		eol = strchr(line, '\n');
+		controllers = strchr(line, ':');
+		cgroup = controllers ? strchr(controllers + 1, ':') : NULL;
+		if (!eol || !cgroup) {
+			ok = false;
+			break;
+		}
+
+		*eol = '\0';
+		*cgroup++ = '\0';
+		controllers++;
+		unified = (*controllers == '\0');
+		if (strncmp(controllers, "name=", 5) == 0)
+			controllers += 5;
+
+		if (unified)
+			ret = snprintf(path, sizeof(path), "/sys/fs/cgroup%s/cgroup.procs", cgroup);
+		else
+			ret = snprintf(path, sizeof(path), "/sys/fs/cgroup/%s%s/cgroup.procs", controllers, cgroup);
+
+		if (ret < 0 || ret >= sizeof(path)) {
+			ok = false;
+			break;
+		}
+
+		if (write_proc_file(path, "0"))
+			continue;
+
+		if (errno != ENOENT) {
+			ok = false;
+			break;
+		}
+
+		// Hybrid layout or a hierarchy that isn't mounted.
+		if (unified) {
+			ret = snprintf(path, sizeof(path), "/sys/fs/cgroup/unified%s/cgroup.procs", cgroup);
+			if (ret < 0 || ret >= sizeof(path) || !write_proc_file(path, "0"))
+				ok = false;
+		}
+	}
+
+	fclose(f);
+
+	return ok;
+}
+
+// Take on the resource limits, OOM score and capability bounding set of the caller.
+static bool copy_caller_limits(pid_t pid)
+{
+	char path[64], buf[4096], ours[64];
+	unsigned long long bounding;
+	bool found = false;
+	FILE *f;
+
+	// Lowering the score takes privileges we may not have when nested.
+	snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", pid);
+	if (!read_proc_file(path, buf, sizeof(buf)) || !read_proc_file("/proc/self/oom_score_adj", ours, sizeof(ours)))
+		return false;
+
+	if (!write_proc_file("/proc/self/oom_score_adj", buf) && atoi(buf) >= atoi(ours))
+		return false;
+
+	for (int i = 0; i < RLIM_NLIMITS; i++) {
+		struct rlimit limit, own;
+
+		if (prlimit(pid, i, NULL, &limit))
+			return false;
+
+		if (prlimit(0, i, &limit, NULL) == 0)
+			continue;
+
+		// Same for going above our own hard limit.
+		if (errno != EPERM || prlimit(0, i, NULL, &own))
+			return false;
+
+		if (limit.rlim_max > own.rlim_max)
+			limit.rlim_max = own.rlim_max;
+
+		if (limit.rlim_cur > limit.rlim_max)
+			limit.rlim_cur = limit.rlim_max;
+
+		if (prlimit(0, i, &limit, NULL))
+			return false;
+	}
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	f = fopen(path, "re");
+	if (!f)
+		return false;
+
+	while (!found && fgets(buf, sizeof(buf), f))
+		found = sscanf(buf, "CapBnd: %llx", &bounding) == 1;
+
+	fclose(f);
+	if (!found)
+		return false;
+
+	for (int cap = 0; cap < 64; cap++) {
+		if (bounding & (1ULL << cap))
+			continue;
+
+		if (prctl(PR_CAPBSET_READ, cap) == 1 && prctl(PR_CAPBSET_DROP, cap))
+			return false;
+	}
+
+	return true;
+}
+
+// Have our next exec run under the LSM label of the caller.
+static bool lsm_exec_as_caller(pid_t pid)
+{
+	char path[64], ours[PATH_MAX], theirs[PATH_MAX], value[PATH_MAX + 8];
+	const char *exec_path = "/proc/self/attr/apparmor/exec";
+	bool apparmor = true;
+	char *mode;
+
+	if (!read_proc_file("/proc/self/attr/apparmor/current", ours, sizeof(ours))) {
+		if (access("/sys/fs/selinux/enforce", F_OK))
+			return true;
+
+		apparmor = false;
+		exec_path = "/proc/self/attr/exec";
+		if (!read_proc_file("/proc/self/attr/current", ours, sizeof(ours)))
+			return false;
+	}
+
+	snprintf(path, sizeof(path), apparmor ? "/proc/%d/attr/apparmor/current" : "/proc/%d/attr/current", pid);
+	if (!read_proc_file(path, theirs, sizeof(theirs)))
+		return false;
+
+	ours[strcspn(ours, "\n")] = '\0';
+	theirs[strcspn(theirs, "\n")] = '\0';
+	if (apparmor) {
+		// Drop the trailing mode.
+		mode = strrchr(ours, ' ');
+		if (mode && mode[1] == '(')
+			*mode = '\0';
+
+		mode = strrchr(theirs, ' ');
+		if (mode && mode[1] == '(')
+			*mode = '\0';
+	}
+
+	if (strcmp(ours, theirs) == 0)
+		return true;
+
+	snprintf(value, sizeof(value), "%s%s", apparmor ? "exec " : "", theirs);
+
+	return write_proc_file(exec_path, value);
 }
 
 // How long the FUSE server of a fuseblk mount may take to answer INIT.
@@ -544,7 +795,7 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 {
 	__do_close int root_fd = -EBADF, dev_fd = -EBADF, fuse_fd = -EBADF, fs_fd = -EBADF,
 		       src_fd = -EBADF, host_root_fd = -EBADF, host_cwd_fd = -EBADF,
-		       devnull_fd = -EBADF, cgroup_procs_fd = -EBADF;
+		       devnull_fd = -EBADF;
 	bool guest_source = false;
 	int fd_tree, ret, status;
 	unsigned int attrs = 0;
@@ -692,17 +943,15 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 	if (fd_tree < 0)
 		die("error: failed to create fuseblk mount: fsmount");
 
-	cgroup_procs_fd = open_caller_cgroup_procs(pid);
-
 	pid_helper = fork();
 	if (pid_helper < 0)
 		die("error: failed to fork FUSE helper");
 
 	if (pid_helper == 0) {
-		// The helper is the instance's process: put it under the
-		// instance's limits before it does anything else.
-		if (!join_caller_cgroup(cgroup_procs_fd))
-			die("error: failed to move the FUSE helper into the caller's cgroup");
+		// The helper is the instance's process: confine it like the
+		// caller before it does anything else.
+		if (!lsm_exec_as_caller(pid) || !join_caller_cgroups(pid) || !copy_caller_limits(pid))
+			die("error: failed to confine the FUSE helper like the caller");
 
 		// The helper belongs to the instance: it gets the host's
 		// /dev/null for its standard streams, so its output never
@@ -711,15 +960,16 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 		if (devnull_fd < 0)
 			die("error: failed to open /dev/null for the FUSE helper");
 
-		take_caller_rlimits(pid);
-		join_caller_namespaces(pidfd, ns_fd);
-
-		attach_userns_fd(ns_fd);
-
 		// Attach to pid namespace so that the fuse daemon belongs to
-		// the correct pid namespace and dies with the container.
+		// the correct pid namespace and dies with the container. Must
+		// come first, a nested user namespace doesn't own it.
 		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
 			die("error: failed to change to target pid namespace");
+
+		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP))
+			die("error: failed to move the FUSE helper into the caller's namespaces");
+
+		attach_userns_fd(ns_fd);
 
 		if (!acquire_basic_creds(pid, pidfd, ns_fd, NULL, NULL))
 			die("error: failed to acquire basic creds");
@@ -755,6 +1005,11 @@ static int fuseblk_create_tree(pid_t pid, int pidfd, int ns_fd, int fd_userns,
 
 		clearenv();
 		if (setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) < 0)
+			_exit(EXIT_FAILURE);
+
+		// Drop the real and saved IDs too, execve() restores
+		// capabilities for a real UID of 0.
+		if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid))
 			_exit(EXIT_FAILURE);
 
 		snprintf(buf, sizeof(buf), "/dev/fd/%d", FUSEBLK_HELPER_FUSE_FD);
@@ -1269,7 +1524,7 @@ static void mount_emulate(void)
 {
 	__do_close int fd_mntns = -EBADF, fd_userns = -EBADF, pidfd = -EBADF,
 		       ns_fd = -EBADF, root_fd = -EBADF, cwd_fd = -EBADF,
-		       cgroup_procs_fd = -EBADF;
+		       fd_userns_caller = -EBADF;
 	char *source = NULL, *shift = NULL, *target = NULL, *fstype = NULL;
 	char *helper = NULL, *opts = NULL;
 	bool use_fuse, use_fuseblk;
@@ -1281,6 +1536,7 @@ static void mount_emulate(void)
 	pid_t pid = -1;
 	unsigned long flags = 0;
 	const void *data;
+	cap_t caps;
 
 	pid = atoi(advance_arg(true));
 	pidfd = atoi(advance_arg(true));
@@ -1353,24 +1609,35 @@ static void mount_emulate(void)
 					      flags, dev_major, dev_minor);
 
 	if (use_fuse) {
-		// mount.fuse and the server it starts are the instance's
-		// processes: this process, which becomes their parent, takes
-		// on the caller's cgroup, limits and namespaces while it is
-		// still the daemon, the cgroup first so that the move doesn't
-		// depend on what the new cgroup namespace shows.
-		cgroup_procs_fd = open_caller_cgroup_procs(pid);
-		if (!join_caller_cgroup(cgroup_procs_fd))
-			die("error: failed to move the FUSE helper into the caller's cgroup");
+		// The kernel never gets to check this mount, so check the caller here.
+		caps = cap_get_pid(pid);
+		if (!caps)
+			_exit(EXIT_FAILURE);
 
-		take_caller_rlimits(pid);
-		join_caller_namespaces(pidfd, ns_fd);
+		if (!incus_cap_is_set(caps, CAP_SYS_ADMIN, CAP_EFFECTIVE))
+			_exit(EXIT_FAILURE);
 
-		attach_userns_fd(ns_fd);
+		// The helper comes from the instance, so confine it like the caller.
+		if (!lsm_exec_as_caller(pid) || !join_caller_cgroups(pid) || !copy_caller_limits(pid))
+			_exit(EXIT_FAILURE);
 
 		// Attach to pid namespace so that if we spawn a fuse daemon
 		// it'll belong to the correct pid namespace and dies with the
-		// container.
-		change_namespaces(pidfd, ns_fd, CLONE_NEWPID);
+		// container. Must come first, a nested user namespace doesn't own it.
+		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
+			_exit(EXIT_FAILURE);
+
+		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP))
+			_exit(EXIT_FAILURE);
+
+		attach_userns_fd(ns_fd);
+	} else if (!use_fuseblk) {
+		// The mount is done from our own user namespace, so check the caller.
+		// A fuseblk caller was checked above and its mount gets attached from
+		// within its own user namespace.
+		fd_userns_caller = caller_userns(ns_fd);
+		if (!caller_may_mount(pid, ns_fd, fd_userns_caller, uid, gid, fsuid, fsgid))
+			_exit(EXIT_FAILURE);
 	}
 
 	if (!acquire_basic_creds(pid, pidfd, ns_fd, &root_fd, &cwd_fd)) {
@@ -1411,6 +1678,10 @@ static void mount_emulate(void)
 
 			clearenv();
 			if (setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) < 0)
+				_exit(EXIT_FAILURE);
+
+			// Drop the real and saved IDs too, execve() restores capabilities for a real UID of 0.
+			if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid))
 				_exit(EXIT_FAILURE);
 
 			if (strcmp(fuse_opts, "") == 0)
@@ -1494,18 +1765,6 @@ static void mount_emulate(void)
 	}
 }
 
-static bool incus_cap_is_set(cap_t caps, cap_value_t cap, cap_flag_t flag)
-{
-	int ret;
-	cap_flag_value_t flagval;
-
-	ret = cap_get_flag(caps, cap, flag, &flagval);
-	if (ret < 0)
-		return false;
-
-	return flagval == CAP_SET;
-}
-
 static void sched_setscheduler_emulate(void)
 {
 	__do_close int pidfd = -EBADF, ns_fd = -EBADF;
@@ -1545,8 +1804,29 @@ static void sched_setscheduler_emulate(void)
 	if (!incus_cap_is_set(caps, CAP_SYS_NICE, CAP_EFFECTIVE))
 		_exit(EXIT_FAILURE);
 
-	if (switch_pidns && !change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
-		_exit(EXIT_FAILURE);
+	if (switch_pidns) {
+		pid_t pid_child;
+
+		if (!change_namespaces(pidfd, ns_fd, CLONE_NEWPID))
+			_exit(EXIT_FAILURE);
+
+		// Only a child gets to run in the PID namespace we attached to.
+		pid_child = fork();
+		if (pid_child < 0)
+			_exit(EXIT_FAILURE);
+
+		if (pid_child == 0) {
+			if (sched_setscheduler(pid_target, policy, &param))
+				_exit(EXIT_FAILURE);
+
+			_exit(EXIT_SUCCESS);
+		}
+
+		if (wait_for_pid(pid_child) != 0)
+			_exit(EXIT_FAILURE);
+
+		return;
+	}
 
 	if (sched_setscheduler(pid_target, policy, &param))
 		_exit(EXIT_FAILURE);

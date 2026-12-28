@@ -1681,6 +1681,16 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	//  shortdesc: Whether AMD SEV-ES (SEV Encrypted State) is enabled for this VM
 	"security.sev.policy.es": validate.Optional(validate.IsBool),
 
+	// gendoc:generate(entity=instance, group=security, key=security.sev.policy.snp)
+	//
+	// ---
+	//  type: bool
+	//  defaultdesc: `false`
+	//  liveupdate: no
+	//  condition: virtual machine
+	//  shortdesc: Whether AMD SEV-SNP (SEV Secure Nested Paging) is enabled for this VM
+	"security.sev.policy.snp": validate.Optional(validate.IsBool),
+
 	// gendoc:generate(entity=instance, group=security, key=security.sev.session.dh)
 	//
 	// ---
@@ -1795,6 +1805,20 @@ var ConfigDeviceVolatileKeys = map[string]func(value string) error{
 	//  type: string
 	//  shortdesc: IO bus in use
 	"io.bus": validate.IsAny,
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.ipv4.address)
+	// The address is assigned from the network's `ipv4.subnets` when no `ipv4.address` property is set on a NIC of a `routed` network.
+	// ---
+	//  type: string
+	//  shortdesc: Assigned IPv4 address
+	"ipv4.address": validate.Optional(validate.IsNetworkAddressV4),
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.ipv6.address)
+	// The address is assigned from the network's `ipv6.subnets` when no `ipv6.address` property is set on a NIC of a `routed` network.
+	// ---
+	//  type: string
+	//  shortdesc: Assigned IPv6 address
+	"ipv6.address": validate.Optional(validate.IsNetworkAddressV6),
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.mig.uuid)
 	// The NVIDIA MIG instance UUID.

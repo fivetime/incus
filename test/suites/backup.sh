@@ -551,6 +551,10 @@ test_backup_import_with_project() {
     # Specify pool explicitly
     incus import "${INCUS_DIR}/c3.tar.gz" -s pool_2
 
+    # Importing over an existing instance fails and leaves it runnable
+    ! incus import "${INCUS_DIR}/c3.tar.gz" -s "${default_pool}" || false
+    incus start c3
+
     incus rm -f c3
 
     # Import from stdin
@@ -880,6 +884,11 @@ test_backup_volume_export_with_project() {
     incus storage volume delete "${custom_vol_pool}" testvol3
     ! incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/missing.tar.gz" testvol3 || false
 
+    # A file that isn't a backup is refused.
+    head -c 1M /dev/zero > "${INCUS_DIR}/notbackup.iso"
+    incus storage volume import-url "${custom_vol_pool}" "http://127.0.0.1:${port}/notbackup.iso" testvol3 2>&1 | grep -F "isn't a volume backup"
+    rm "${INCUS_DIR}/notbackup.iso"
+
     if [ "${project}" != "default" ]; then
         # Downloads are bounded by the project's disk budget.
         disk_usage="$(incus query "/1.0/projects/${project}-b/state" | jq -r .resources.disk.usage)"
@@ -1048,8 +1057,8 @@ test_backup_volume_expiry() {
 
     # Create storage volume backups using the API directly.
     # The first one is created with an expiry date, the second one never expires.
-    incus query -X POST -d '{\"expires_at\":\"2023-07-17T00:00:00Z\"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
-    incus query -X POST -d '{}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
+    incus query -X POST --wait -d '{\"expires_at\":\"2023-07-17T00:00:00Z\"}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
+    incus query -X POST --wait -d '{}' /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups
 
     # Check that both backups are listed.
     [ "$(incus query /1.0/storage-pools/"${poolName}"/volumes/custom/vol1/backups | jq '.[]' | wc -l)" -eq 2 ]

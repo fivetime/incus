@@ -18,6 +18,7 @@ import (
 	"github.com/lxc/incus/v7/internal/jmap"
 	"github.com/lxc/incus/v7/internal/migration"
 	"github.com/lxc/incus/v7/internal/server/instance"
+	"github.com/lxc/incus/v7/internal/server/instance/operationlock"
 	localMigration "github.com/lxc/incus/v7/internal/server/migration"
 	"github.com/lxc/incus/v7/internal/server/operations"
 	"github.com/lxc/incus/v7/shared/api"
@@ -174,6 +175,7 @@ type migrationSourceWs struct {
 	devices               api.DevicesMap
 	skipDependentVolumes  []string
 	keepPaused            bool
+	instOp                *operationlock.InstanceOperation
 
 	pushCertificate  string
 	pushOperationURL string
@@ -222,6 +224,10 @@ type migrationSink struct {
 	refresh               bool
 	refreshExcludeOlder   bool
 	migrationAttemptGuard func() error
+	allowDependentVolumes bool
+	allowBaseImage        bool
+
+	dependentVolumeCreated func(deviceName string)
 }
 
 // MigrationSinkArgs arguments to configure migration sink.
@@ -239,9 +245,14 @@ type migrationSinkArgs struct {
 	Live                  bool
 	Refresh               bool
 	RefreshExcludeOlder   bool
+	AllowDependentVolumes bool
+	AllowBaseImage        bool
 	ClusterMoveSourceName string
 	MigrationAttemptGuard func() error
 	Snapshots             []*migration.Snapshot
+
+	// Called with the device name of each dependent volume the migration creates.
+	DependentVolumeCreated func(deviceName string)
 
 	// Storage specific fields
 	StoragePool string

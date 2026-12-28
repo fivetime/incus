@@ -20,6 +20,10 @@ test_remote_url() {
         # an invalid protocol returns an error
         ! incus_remote remote add test "${url}" --accept-certificate --token foo --protocol foo || false
 
+        # a name that isn't a plain file name returns an error
+        ! incus_remote remote add ../test "${url}" --protocol=simplestreams || false
+        ! incus_remote remote add foo/test "${url}" --protocol=simplestreams || false
+
         if echo "${url}" | grep -q linuxcontainers.org; then
             incus_remote remote add test "${url}" --protocol=simplestreams
         else
@@ -103,6 +107,20 @@ test_remote_generate_certificate() {
         timeout --preserve-status "${INCUS_CLI_TIMEOUT:-120}" script -qefc \
             "incus list test:" /dev/null
 
+    # Get the password from a helper.
+    sed -i 's/key_helper: .*/key_helper: echo test-password/' "${INCUS_CONF}/config.yml"
+    incus list test: < /dev/null
+    sed -i 's/key_helper: .*/key_helper: echo wrong-password/' "${INCUS_CONF}/config.yml"
+    ! incus list test: < /dev/null || false
+
+    # The helper gets the key path and remote name.
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\n[ "${INCUS_KEY_REMOTE}" = "test" ] || exit 1\n[ "${INCUS_KEY_PATH}" = "%s/client.key" ] || exit 1\necho test-password\n' "${INCUS_CONF}" > "${TEST_DIR}/key-helper"
+    chmod +x "${TEST_DIR}/key-helper"
+    sed -i "s|key_helper: .*|key_helper: ${TEST_DIR}/key-helper|" "${INCUS_CONF}/config.yml"
+    incus list test: < /dev/null
+    rm "${TEST_DIR}/key-helper"
+
     incus config trust remove "$(cert_fingerprint "${INCUS_CONF}/client.crt")"
     incus_remote remote remove test
     rm -rf "${INCUS_CONF}"
@@ -140,6 +158,95 @@ test_remote_generate_certificate() {
     incus config trust remove "$(cert_fingerprint "${cert_path}")"
     incus_remote remote remove test
     rm -rf "${INCUS_CONF}"
+}
+
+test_remote_agent() {
+    if ! command -v ssh-agent > /dev/null 2>&1; then
+        echo "==> SKIP: ssh-agent isn't available"
+        return
+    fi
+
+    # shellcheck disable=SC2034,SC2039,3043
+    local INCUS_CONF SSH_AUTH_SOCK SSH_AGENT_PID keys token bits
+
+    # Use separate configurations to preserve the suite's client credentials.
+    INCUS_CONF=$(mktemp -d -p "${TEST_DIR}" XXX)
+    export INCUS_CONF
+
+    keys=$(mktemp -d -p "${TEST_DIR}" XXX)
+    eval "$(ssh-agent -a "${keys}/agent.sock")" > /dev/null
+
+    # An empty agent or one with only unsupported keys can't be used.
+    ! incus_remote remote get-client-certificate --agent || false
+    ssh-keygen -q -t rsa -N "" -C rsa -f "${keys}/rsa"
+    ssh-add -q "${keys}/rsa"
+    ! incus_remote remote get-client-certificate --agent || false
+    [ ! -e "${INCUS_CONF}/agent.crt" ]
+
+    # Get the certificate of an Ed25519 key and have the server trust it.
+    ssh-keygen -q -t ed25519 -N "" -C ed25519 -f "${keys}/ed25519"
+    ssh-add -q "${keys}/ed25519"
+    incus_remote remote get-client-certificate --agent > "${keys}/ed25519.crt"
+    cmp "${keys}/ed25519.crt" "${INCUS_CONF}/agent.crt"
+    incus config trust add-certificate "${keys}/ed25519.crt"
+
+    incus_remote remote add test "https://${INCUS_ADDR}" --agent --accept-certificate
+    grep -F "key_agent: true" "${INCUS_CONF}/config.yml"
+    [ ! -e "${INCUS_CONF}/client.key" ]
+    incus_remote query test:/1.0 | jq -e '.auth == "trusted"'
+    incus_remote list test:
+
+    # The keepalive proxy authenticates through the agent too.
+    incus_remote remote set-keepalive test 30
+    incus_remote list test:
+    [ -S "${INCUS_CONF}/keepalive/test.socket" ]
+    incus_remote remote set-keepalive test 0
+    pkill -f "incus remote proxy test: ${INCUS_CONF}/keepalive/test.socket"
+
+    # The remote can't be used without the key.
+    ssh-add -q -d "${keys}/ed25519"
+    ! incus_remote list test: || false
+    ssh-add -q "${keys}/ed25519"
+    incus_remote list test:
+
+    # With more than one usable key, the key has to be selected.
+    ssh-keygen -q -t ecdsa -b 256 -N "" -C ecdsa256 -f "${keys}/ecdsa256"
+    ssh-add -q "${keys}/ecdsa256"
+    rm "${INCUS_CONF}/agent.crt"
+    ! incus_remote remote get-client-certificate --agent || false
+    incus_remote remote get-client-certificate --agent-key ed25519 > "${keys}/ed25519-new.crt"
+    ! incus_remote remote get-client-certificate --agent-key ecdsa256 || false
+
+    # A new certificate for the same key isn't trusted.
+    ! incus_remote list test: || false
+    cp "${keys}/ed25519.crt" "${INCUS_CONF}/agent.crt"
+    incus_remote list test:
+
+    incus config trust remove "$(cert_fingerprint "${keys}/ed25519.crt")"
+    incus_remote remote remove test
+    rm -rf "${INCUS_CONF}"
+
+    # Add remotes through a token with each of the ECDSA key sizes.
+    ssh-keygen -q -t ecdsa -b 384 -N "" -C ecdsa384 -f "${keys}/ecdsa384"
+    ssh-keygen -q -t ecdsa -b 521 -N "" -C ecdsa521 -f "${keys}/ecdsa521"
+
+    for bits in 256 384 521; do
+        INCUS_CONF=$(mktemp -d -p "${TEST_DIR}" XXX)
+
+        ssh-add -q -D
+        ssh-add -q "${keys}/ecdsa${bits}"
+
+        token="$(incus config trust add foo -q)"
+        incus_remote remote add test "${token}" --agent
+        incus_remote query test:/1.0 | jq -e '.auth == "trusted"'
+
+        incus config trust remove "$(cert_fingerprint "${INCUS_CONF}/agent.crt")"
+        incus_remote remote remove test
+        rm -rf "${INCUS_CONF}"
+    done
+
+    ssh-agent -k > /dev/null
+    rm -rf "${keys}"
 }
 
 test_remote_url_with_token() {
@@ -248,6 +355,13 @@ test_remote_url_with_token() {
 
     # The enrolled certificate can authenticate and the token is gone
     [ "$(curl -k -s --key "${TEST_DIR}/token-client2.key" --cert "${TEST_DIR}/token-client2.crt" "https://${INCUS_ADDR}/1.0/instances" | jq '.status_code')" -eq 200 ]
+    [ "$(curl -k -s -X POST -d "{\"trust_token\":\"${token}\",\"certificate\":\"${cert}\"}" "https://${INCUS_ADDR}/1.0/certificates" | jq '.error_code')" -eq 403 ]
+
+    # A restricted token doesn't accept a CA certificate in the request body (openssl makes self-signed certificates CA certificates)
+    incus config trust add -q --projects foo --restricted bar
+    token="$(incus config trust list-tokens -f csv -c t)"
+    gen_cert_and_key "${TEST_DIR}/token-client3.key" "${TEST_DIR}/token-client3.crt" "incus.local"
+    cert="$(sed ':a;N;$!ba;s/\n/\\n/g' "${TEST_DIR}/token-client3.crt")"
     [ "$(curl -k -s -X POST -d "{\"trust_token\":\"${token}\",\"certificate\":\"${cert}\"}" "https://${INCUS_ADDR}/1.0/certificates" | jq '.error_code')" -eq 403 ]
 
     incus config trust list -cf -fcsv | while read -r line; do

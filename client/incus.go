@@ -19,6 +19,7 @@ import (
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/tcp"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // ProtocolIncus represents an Incus API server.
@@ -182,7 +183,7 @@ func (r *ProtocolIncus) DoWebsocket(dialer websocket.Dialer, uri string, req *ht
 		return r.oidcClient.dial(dialer, uri, req)
 	}
 
-	return dialer.Dial(uri, req.Header)
+	return dialer.DialContext(req.Context(), uri, req.Header)
 }
 
 // addClientHeaders sets headers from client settings.
@@ -287,7 +288,7 @@ func (r *ProtocolIncus) rawQuery(method string, url string, data any, ETag strin
 	// Log the request
 	logger.Debug("Sending request to Incus", logger.Ctx{
 		"method": method,
-		"url":    url,
+		"url":    util.RedactURL(url),
 		"etag":   ETag,
 	})
 
@@ -506,7 +507,7 @@ func (r *ProtocolIncus) rawWebsocket(url string) (*websocket.Conn, error) {
 	req := &http.Request{URL: &r.httpBaseURL, Header: http.Header{}}
 
 	// Establish the connection
-	conn, resp, err := r.DoWebsocket(dialer, url, req)
+	conn, resp, err := r.DoWebsocket(dialer, url, req.WithContext(r.ctx))
 	if err != nil {
 		if resp != nil {
 			apiResp, _, parseErr := r.parseResponse(resp)
@@ -533,7 +534,7 @@ func (r *ProtocolIncus) rawWebsocket(url string) (*websocket.Conn, error) {
 	}
 
 	// Log the data
-	logger.Debugf("Connected to the websocket: %v", url)
+	logger.Debugf("Connected to the websocket: %v", util.RedactURL(url))
 
 	return conn, nil
 }

@@ -245,7 +245,7 @@ func storagePoolVolumeSnapshotsTypePost(d *Daemon, r *http.Request) response.Res
 			return nil
 		})
 
-		req.Name = fmt.Sprintf(renderedPattern, i)
+		req.Name = strings.Replace(renderedPattern, "%d", strconv.Itoa(i), 1)
 	} else if req.Name == "" && renderedPattern != pattern {
 		req.Name = renderedPattern
 	} else if req.Name != "" {
@@ -544,13 +544,6 @@ func storagePoolVolumeSnapshotsTypeGet(d *Daemon, r *http.Request) response.Resp
 			if err != nil {
 				return response.SmartError(err)
 			}
-
-			volumeUsedBy, err := storagePoolVolumeUsedByGet(s, projectName, poolName, vol)
-			if err != nil {
-				return response.SmartError(err)
-			}
-
-			vol.UsedBy = project.FilterUsedBy(s.Authorizer, r, volumeUsedBy)
 
 			tmp := &api.StorageVolumeSnapshot{}
 			tmp.Config = vol.Config
@@ -1736,6 +1729,24 @@ func pruneExpiredCustomVolumeSnapshots(ctx context.Context, s *state.State, expi
 		if err != nil {
 			customVolSnapshotsPruneRunning.Delete(v.ID)
 			l.Error("Error loading pool for volume snapshot", logger.Ctx{"err": err})
+			continue
+		}
+
+		// Dependent volume snapshots are removed along with their instance snapshot.
+		parentName, _, _ := api.GetParentAndSnapshotName(v.Name)
+		var parentDBVolume *db.StorageVolume
+		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			parentDBVolume, err = tx.GetStoragePoolVolume(ctx, pool.ID(), v.ProjectName, db.StoragePoolVolumeTypeCustom, parentName, true)
+			return err
+		})
+		if err != nil {
+			customVolSnapshotsPruneRunning.Delete(v.ID)
+			l.Error("Error loading parent volume for volume snapshot", logger.Ctx{"err": err})
+			continue
+		}
+
+		if util.IsTrue(parentDBVolume.Config["dependent"]) {
+			customVolSnapshotsPruneRunning.Delete(v.ID)
 			continue
 		}
 

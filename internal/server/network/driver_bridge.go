@@ -380,7 +380,9 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		"ipv4.routes": validate.Optional(validate.IsListOf(validate.IsNetworkV4)),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv4.routing)
-		//
+		// For the network to function, traffic must be routable between networks and out of the host.
+		// When this is enabled, Incus turns on IPv4 forwarding on the host.
+		// Additional restrictions can be applied through the host firewall or {ref}`network-acls`.
 		// ---
 		//  type: bool
 		//  condition: IPv4 DHCP
@@ -503,7 +505,9 @@ func (n *bridge) Validate(config map[string]string, clientType request.ClientTyp
 		"ipv6.routes": validate.Optional(validate.IsListOf(validate.IsNetworkV6)),
 
 		// gendoc:generate(entity=network_bridge, group=common, key=ipv6.routing)
-		//
+		// For the network to function, traffic must be routable between networks and out of the host.
+		// When this is enabled, Incus turns on IPv6 forwarding on the host.
+		// Additional restrictions can be applied through the host firewall or {ref}`network-acls`.
 		// ---
 		//  type: bool
 		//  condition: IPv6 address
@@ -1453,9 +1457,15 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 
 		// Allow forwarding.
 		if util.IsTrueOrEmpty(n.config["ipv4.routing"]) {
+			current, _ := localUtil.SysctlGet("net/ipv4/ip_forward")
+
 			err = localUtil.SysctlSet("net/ipv4/ip_forward", "1")
 			if err != nil {
 				return err
+			}
+
+			if strings.TrimSpace(current) != "1" {
+				n.logger.Info("Enabled IPv4 forwarding on the host")
 			}
 
 			if n.hasIPv4Firewall() {
@@ -1776,11 +1786,17 @@ func (n *bridge) setup(oldConfig map[string]string) error {
 			}
 
 			// Then set forwarding for all of them.
+			current, _ := localUtil.SysctlGet("net/ipv6/conf/all/forwarding")
+
 			for _, entry := range entries {
 				err = localUtil.SysctlSet(fmt.Sprintf("net/ipv6/conf/%s/forwarding", entry.Name()), "1")
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
+			}
+
+			if strings.TrimSpace(current) != "1" {
+				n.logger.Info("Enabled IPv6 forwarding on the host")
 			}
 
 			if n.hasIPv6Firewall() {
@@ -2704,6 +2720,8 @@ func (n *bridge) getExternalSubnetInUse() ([]externalSubnetUsage, error) {
 			return fmt.Errorf("Failed loading network forward listen addresses: %w", err)
 		}
 
+		projectNetworksForwardsOnUplink = make(map[string]map[int64][]string)
+
 		for projectName, networks := range networksByProjects {
 			for _, networkName := range networks {
 				networkID, err := tx.GetNetworkID(ctx, projectName, networkName)
@@ -2719,7 +2737,6 @@ func (n *bridge) getExternalSubnetInUse() ([]externalSubnetUsage, error) {
 					return fmt.Errorf("Failed loading network forward listen addresses: %w", err)
 				}
 
-				projectNetworksForwardsOnUplink = make(map[string]map[int64][]string)
 				for _, forward := range networkForwards {
 					// Filter network forwards that belong to this specific cluster member
 					if forward.NodeID.Valid && (forward.NodeID.Int64 == tx.GetNodeID()) {
@@ -2925,6 +2942,11 @@ func (n *bridge) ForwardCreate(forward api.NetworkForwardsPost, clientType reque
 		}
 
 		forwardID, err = dbCluster.CreateNetworkForward(ctx, tx.Tx(), dbRecord)
+		if err != nil {
+			return err
+		}
+
+		err = dbCluster.CheckLimits(ctx, tx.Tx(), "networks_forwards", "network_forward", -1, forward.Config, nil)
 		if err != nil {
 			return err
 		}
@@ -3138,6 +3160,11 @@ func (n *bridge) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, 
 		}
 
 		err = dbCluster.UpdateNetworkForward(ctx, tx.Tx(), n.ID(), listenAddress, fwd)
+		if err != nil {
+			return err
+		}
+
+		err = dbCluster.CheckLimits(ctx, tx.Tx(), "networks_forwards", "network_forward", curForwardID, newForward.Config, nil)
 		if err != nil {
 			return err
 		}

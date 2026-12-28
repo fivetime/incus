@@ -104,6 +104,7 @@ func (d *ceph) Info() Info {
 		VolumeMultiNode:              d.isRemote(),
 		BlockBacking:                 true,
 		RunningCopyFreeze:            true,
+		AtomicBlockSnapshots:         true,
 		DirectIO:                     true,
 		IOUring:                      true,
 		MountedRoot:                  false,

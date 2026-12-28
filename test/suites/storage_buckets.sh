@@ -110,6 +110,11 @@ test_storage_buckets() {
     ! incus storage bucket create "${poolName}" fooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo || false
     ! incus storage bucket create "${poolName}" "foo bar" || false
 
+    # Check that a bucket cannot take over an existing radosgw user.
+    if [ "$incus_backend" = "ceph" ]; then
+        ! incus storage bucket create "${poolName}" incus-admin || false
+    fi
+
     # Create bucket.
     initCreds=$(incus storage bucket create "${poolName}" "${bucketPrefix}.foo" user.foo=comment --description "Test description")
     initAccessKey=$(echo "${initCreds}" | awk '{ if ($2 == "access" && $3 == "key:") {print $4}}')
@@ -176,6 +181,15 @@ test_storage_buckets() {
         expiredURL=$(s3cmdrun "${incus_backend}" "${adAccessKey}" "${adSecretKey}" signurl "s3://${bucketPrefix}.foo/${incusTestFile}" "${expiredEpoch}" | tr -d '[:space:]')
         expiredURL="https://${expiredURL#http://}"
         ! curl -sS -k -f "${expiredURL}" -o /dev/null || false
+
+        # Unsupported sub-resources must be refused and leave the object alone.
+        objectURL="${s3Endpoint}/${bucketPrefix}.foo/${incusTestFile}"
+        curl -sS -k --aws-sigv4 "aws:amz:us-east-1:s3" --user "${adAccessKey}:${adSecretKey}" -X PUT -d "<Tagging/>" "${objectURL}?tagging" | grep -q "<Code>NotImplemented</Code>"
+        curl -sS -k --aws-sigv4 "aws:amz:us-east-1:s3" --user "${adAccessKey}:${adSecretKey}" -X DELETE "${objectURL}?tagging" | grep -q "<Code>NotImplemented</Code>"
+        curl -sS -k --aws-sigv4 "aws:amz:us-east-1:s3" --user "${adAccessKey}:${adSecretKey}" -X DELETE "${objectURL}?versionId=abc" | grep -q "<Code>NotImplemented</Code>"
+        s3cmdrun "${incus_backend}" "${adAccessKey}" "${adSecretKey}" get "s3://${bucketPrefix}.foo/${incusTestFile}" "${incusTestFile}.get"
+        cmp "${incusTestFile}" "${incusTestFile}.get"
+        rm "${incusTestFile}.get"
 
         # Test paginated listing (ListObjects and ListObjectsV2).
         echo "page" > "${incusTestFile}.page"

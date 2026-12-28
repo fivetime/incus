@@ -9,6 +9,7 @@ package seccomp
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <linux/seccomp.h>
 #include <linux/types.h>
 #include <linux/kdev_t.h>
@@ -272,11 +273,48 @@ static inline int bpf(int cmd, union bpf_attr *attr, size_t size)
 	return syscall(__NR_bpf, cmd, attr, size);
 }
 
+#ifndef CAP_BPF
+#define CAP_BPF 39
+#endif
+
+// Load a device cgroup program with just the CAP_BPF and CAP_NET_ADMIN it needs.
+// CAP_PERFMON or CAP_SYS_ADMIN would allow the program to read kernel memory.
+static int bpf_prog_load_restricted(union bpf_attr *attr, size_t size, bool *caps_lost)
+{
+	struct __user_cap_header_struct hdr = {
+		.version = _LINUX_CAPABILITY_VERSION_3,
+	};
+	struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {},
+				      load_caps[_LINUX_CAPABILITY_U32S_3];
+	int fd, saved_errno;
+
+	if (syscall(__NR_capget, &hdr, caps))
+		return -1;
+
+	// The two capabilities each live in a word of their own.
+	memcpy(load_caps, caps, sizeof(caps));
+	load_caps[CAP_TO_INDEX(CAP_NET_ADMIN)].effective &= CAP_TO_MASK(CAP_NET_ADMIN);
+	load_caps[CAP_TO_INDEX(CAP_BPF)].effective &= CAP_TO_MASK(CAP_BPF);
+
+	if (syscall(__NR_capset, &hdr, load_caps))
+		return -1;
+
+	fd = bpf(BPF_PROG_LOAD, attr, size);
+	saved_errno = errno;
+
+	// The caller must not reuse this thread if it can't get its capabilities back.
+	if (syscall(__NR_capset, &hdr, caps))
+		*caps_lost = true;
+
+	errno = saved_errno;
+	return fd;
+}
+
 static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 			      int tgid, struct seccomp_notify_proxy_msg *msg,
 			      struct seccomp_notif *req, struct seccomp_notif_resp *resp,
 			      int *bpf_cmd, int *bpf_prog_type, int *bpf_attach_type,
-			      unsigned int flags)
+			      bool *caps_lost, unsigned int flags)
 {
 	__do_close int pidfd = -EBADF, bpf_target_fd = -EBADF, bpf_attach_fd = -EBADF,
 		       bpf_prog_fd = -EBADF;
@@ -351,7 +389,15 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 		if (ret != insn_size)
 			return -EIO;
 
-		memcpy(&new_attr, &attr, sizeof(attr));
+		// Only pass plain values, file descriptors and pointers would refer to our own process.
+		new_attr.prog_type		= attr.prog_type;
+		new_attr.insn_cnt		= attr.insn_cnt;
+		new_attr.log_level		= attr.log_level;
+		new_attr.log_size		= attr.log_size;
+		new_attr.kern_version		= attr.kern_version;
+		new_attr.prog_flags		= attr.prog_flags;
+		new_attr.expected_attach_type	= attr.expected_attach_type;
+		memcpy(new_attr.prog_name, attr.prog_name, sizeof(new_attr.prog_name));
 
 		if (attr.log_size > sizeof(log_buf))
 			new_attr.log_size = sizeof(log_buf);
@@ -364,7 +410,7 @@ static int handle_bpf_syscall(pid_t pid_target, int notify_fd, int mem_fd,
 
 		new_attr.insns		= ptr_to_u64(insn);
 		new_attr.license	= ptr_to_u64(license);
-		bpf_prog_fd = bpf(cmd, &new_attr, sizeof(new_attr));
+		bpf_prog_fd = bpf_prog_load_restricted(&new_attr, sizeof(new_attr), caps_lost);
 		if (bpf_prog_fd < 0) {
 			int saved_errno = errno;
 
@@ -474,6 +520,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -1128,19 +1175,27 @@ func NewSeccompServer(s *state.State, path string, findPID func(pid int32, s *st
 					return
 				}
 
+				// Handlers respond on the raw descriptor, so only close it once they're all done.
+				var handlers sync.WaitGroup
+
+				defer func() {
+					_ = c.Close()
+					handlers.Wait()
+					_ = unixFile.Close()
+				}()
+
 				for {
 					siov := NewSeccompIovec(ucred)
 					bytes, err := siov.ReceiveSeccompIovec(int(unixFile.Fd()))
 					if err != nil {
 						logger.Debugf("Disconnected from seccomp socket after failed receive: pid=%v, err=%s", ucred.Pid, err)
-						_ = c.Close()
 						return
 					}
 
 					if siov.IsValidSeccompIovec(bytes) {
-						go func() { _ = server.HandleValid(int(unixFile.Fd()), siov, findPID) }()
+						handlers.Go(func() { _ = server.HandleValid(int(unixFile.Fd()), siov, findPID) })
 					} else {
-						go server.HandleInvalid(int(unixFile.Fd()), siov)
+						handlers.Go(func() { server.HandleInvalid(int(unixFile.Fd()), siov) })
 					}
 				}
 			}()
@@ -1334,6 +1389,57 @@ func (siov *Iovec) NotifIDValid() bool {
 	return C.seccomp_notify_id_valid(C.int(siov.notifyFd), siov.req) == 0
 }
 
+// callerCanMknod reports whether the caller holds CAP_MKNOD in the user namespace owning its mount namespace.
+func (siov *Iovec) callerCanMknod() bool {
+	pid := int(siov.req.pid)
+
+	mntNS, err := os.Open(fmt.Sprintf("/proc/%d/ns/mnt", pid))
+	if err != nil {
+		return false
+	}
+
+	defer func() { _ = mntNS.Close() }()
+
+	// Capabilities only count in the user namespace owning the mount namespace.
+	ownerFd, err := unix.IoctlRetInt(int(mntNS.Fd()), unix.NS_GET_USERNS)
+	if err != nil {
+		return false
+	}
+
+	defer func() { _ = unix.Close(ownerFd) }()
+
+	var ownerNS, callerNS unix.Stat_t
+
+	err = unix.Fstat(ownerFd, &ownerNS)
+	if err != nil {
+		return false
+	}
+
+	err = unix.Stat(fmt.Sprintf("/proc/%d/ns/user", pid), &callerNS)
+	if err != nil {
+		return false
+	}
+
+	if ownerNS.Dev != callerNS.Dev || ownerNS.Ino != callerNS.Ino {
+		return false
+	}
+
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3, Pid: int32(pid)}
+	data := [2]unix.CapUserData{}
+
+	err = unix.Capget(&hdr, &data[0])
+	if err != nil {
+		return false
+	}
+
+	if data[unix.CAP_MKNOD/32].Effective&(1<<(unix.CAP_MKNOD%32)) == 0 {
+		return false
+	}
+
+	// Make sure all of this was about the caller and not a later user of its PID.
+	return siov.NotifIDValid()
+}
+
 func (srv *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int {
 	// The path was read from the caller's memory, which the guest can stall; make sure the caller
 	// is still the one blocked in the syscall before acting on its PID.
@@ -1355,15 +1461,24 @@ func (srv *Server) doDeviceSyscall(c Instance, args *MknodArgs, siov *Iovec) int
 	// mknod stuff in it, access will ultimately be denied.
 	//
 	// Instead go straight to the fallback mechanism of using a bind-mount.
-	if !strings.HasPrefix(dev["path"], "/dev") {
+	if !strings.HasPrefix(filepath.Clean(dev["path"]), "/dev/") {
 		errno := CallForkmknod(c, dev, int(args.cPid), srv.s)
 		if errno != int(-C.ENOMEDIUM) {
 			return errno
 		}
 	}
 
+	// As with a real device node, the caller needs CAP_MKNOD.
+	if !siov.callerCanMknod() {
+		return int(-C.EPERM)
+	}
+
 	err := c.InsertSeccompUnixDevice(fmt.Sprintf("forkmknod.unix.%d", int(args.cPid)), dev, int(args.cPid))
 	if err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return int(-C.EEXIST)
+		}
+
 		return int(-C.EPERM)
 	}
 
@@ -1594,6 +1709,10 @@ func (srv *Server) HandleSetxattrSyscall(c Instance, siov *Iovec) int {
 		"setxattr",
 		fmt.Sprintf("%d", args.pid),
 		fmt.Sprintf("%d", pidFdNr),
+		fmt.Sprintf("%d", uid),
+		fmt.Sprintf("%d", gid),
+		fmt.Sprintf("%d", fsuid),
+		fmt.Sprintf("%d", fsgid),
 		fmt.Sprintf("%d", args.nsuid),
 		fmt.Sprintf("%d", args.nsgid),
 		fmt.Sprintf("%d", args.nsfsuid),
@@ -1700,15 +1819,15 @@ func (srv *Server) HandleSchedSetschedulerSyscall(c Instance, siov *Iovec) int {
 		args.switchPidns = 1
 	}
 
+	// int policy
+	args.policy = C.int(siov.req.data.args[1])
+
 	// error out if policy < 0
 	if args.policy < 0 {
 		ctx["syscall_continue"] = "true"
 		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
 		return 0
 	}
-
-	// int policy
-	args.policy = C.int(siov.req.data.args[1])
 
 	schedParamArgs := C.struct_sched_param{}
 	_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&schedParamArgs), C.INCUS_SCHED_PARAM_SIZE, C.off_t(siov.req.data.args[2]))
@@ -2020,6 +2139,11 @@ func (srv *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 		b = (*(*[sz]byte)(unsafe.Pointer(&info)))[:]
 	}
 
+	// Don't write to the memory of a caller that already returned from the syscall.
+	if !siov.NotifIDValid() {
+		return 0
+	}
+
 	// Write sysinfo response into buffer.
 	_, err = unix.Pwrite(siov.memFd, b, int64(siov.req.data.args[0]))
 	if err != nil {
@@ -2256,14 +2380,6 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 	args.fstype = C.GoString(&mntFs[0])
 	ctx["fstype"] = args.fstype
 
-	// idmap shift
-	fullSrcPath := filepath.Join(fmt.Sprintf("/proc/%d/root/", args.pid), args.source)
-	if util.PathExists(fullSrcPath) {
-		args.idmapType = srv.MountSyscallShift(c, fullSrcPath, args.fstype)
-	} else {
-		args.idmapType = srv.MountSyscallShift(c, args.source, args.fstype)
-	}
-
 	// unsigned long mountflags
 	args.flags = int(siov.req.data.args[3])
 
@@ -2359,6 +2475,7 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 		return 0
 	}
 
+	args.idmapType = idmap.StorageTypeNone
 	if lxcfsDir == "" {
 		var ok bool
 
@@ -2367,6 +2484,11 @@ func (srv *Server) HandleMountSyscall(c Instance, siov *Iovec) int {
 			ctx["syscall_continue"] = "true"
 			C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
 			return 0
+		}
+
+		// idmap shift (the check mounts the source, so only run it for a mount that's allowed)
+		if fuseBinary == "" {
+			args.idmapType = srv.MountSyscallShift(c, &args)
 		}
 	}
 
@@ -2575,6 +2697,7 @@ func (srv *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 	defer logger.Debug("Handling bpf syscall", ctx)
 	var bpfCmd, bpfProgType, bpfAttachType, tgid C.int
 	var flags C.uint
+	var capsLost C.bool
 
 	if util.IsFalseOrEmpty(c.ExpandedConfig()["security.syscalls.intercept.bpf.devices"]) {
 		ctx["syscall_continue"] = "true"
@@ -2586,8 +2709,7 @@ func (srv *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 	flags |= C.PIDFD_THREAD
 	tgid = -1
 
-	// Locking to a thread shouldn't be necessary but it still makes me
-	// queezy that Go could just wander off to somewhere.
+	// Programs get loaded with reduced capabilities which are per thread.
 	runtime.LockOSThread()
 	ret := C.handle_bpf_syscall(
 		C.pid_t(siov.req.pid),
@@ -2599,9 +2721,17 @@ func (srv *Server) HandleBpfSyscall(c Instance, siov *Iovec) int {
 		siov.resp,
 		&bpfCmd,
 		&bpfProgType,
-		&bpfAttachType, flags,
+		&bpfAttachType,
+		&capsLost, flags,
 	)
-	runtime.UnlockOSThread()
+
+	if capsLost {
+		// Stay locked so Go terminates the thread rather than reusing it.
+		logger.Error("Failed to restore capabilities after loading bpf program", ctx)
+	} else {
+		runtime.UnlockOSThread()
+	}
+
 	ctx["bpf_cmd"] = fmt.Sprintf("%d", bpfCmd)
 	ctx["bpf_prog_type"] = fmt.Sprintf("%d", bpfProgType)
 	ctx["bpf_attach_type"] = fmt.Sprintf("%d", bpfAttachType)
@@ -2645,6 +2775,13 @@ func (srv *Server) HandleValid(fd int, siov *Iovec, findPID func(pid int32, s *s
 	defer siov.PutSeccompIovec()
 
 	c, err := findPID(int32(siov.msg.monitor_pid), srv.s)
+
+	// Don't act on a request that LXC already gave up on.
+	if !siov.NotifIDValid() {
+		srv.dropClient(fd, siov)
+		return nil
+	}
+
 	if err != nil {
 		_ = siov.SendSeccompIovec(fd, 0, seccompUserNotifFlagContinue)
 
@@ -2654,12 +2791,24 @@ func (srv *Server) HandleValid(fd int, siov *Iovec, findPID func(pid int32, s *s
 
 	errno := srv.handleSyscall(c, siov)
 
+	// A late reply would be taken by LXC as the answer to its next request.
+	if !siov.NotifIDValid() {
+		srv.dropClient(fd, siov)
+		return nil
+	}
+
 	err = siov.SendSeccompIovec(fd, errno, 0)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// dropClient disconnects a client, having LXC reconnect on its next request.
+func (srv *Server) dropClient(fd int, siov *Iovec) {
+	logger.Warn("Disconnecting seccomp client after an expired notification", logger.Ctx{"pid": siov.ucred.Pid, "seccomp_notify_id": siov.req.id})
+	_ = unix.Shutdown(fd, unix.SHUT_RDWR)
 }
 
 // Stop stops a seccomp server.
@@ -2963,8 +3112,30 @@ func (srv *Server) mountSyscallFuseblkRemount(c Instance, args *MountArgs) (uint
 	return stx.Dev_major, stx.Dev_minor, true
 }
 
+// mountSyscallSource opens the source of a mount syscall within the root of its caller.
+func mountSyscallSource(root string, source string) (*os.File, error) {
+	// Open file handle to the root for use with openat2 later.
+	rootDir, err := os.OpenFile(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	defer logger.WarnOnError(rootDir.Close, "Failed to close root directory")
+
+	// Use openat2 to prevent resolving to a path outside of the root.
+	fd, err := unix.Openat2(int(rootDir.Fd()), source, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return os.NewFile(uintptr(fd), source), nil
+}
+
 // MountSyscallShift checks whether this mount syscall needs shifting.
-func (srv *Server) MountSyscallShift(c Instance, path string, fsType string) idmap.StorageType {
+func (srv *Server) MountSyscallShift(c Instance, args *MountArgs) idmap.StorageType {
 	if util.IsTrue(c.ExpandedConfig()["security.syscalls.intercept.mount.shift"]) {
 		diskIdmap, err := c.DiskIdmap()
 		if err != nil {
@@ -2972,7 +3143,15 @@ func (srv *Server) MountSyscallShift(c Instance, path string, fsType string) idm
 		}
 
 		if diskIdmap == nil {
-			return c.IdmappedStorage(path, fsType)
+			// Only ever check a source that exists in the instance, never a path of the host.
+			source, err := mountSyscallSource(fmt.Sprintf("/proc/%d/root", args.pid), args.source)
+			if err != nil {
+				return idmap.StorageTypeNone
+			}
+
+			defer logger.WarnOnError(source.Close, "Failed to close mount source")
+
+			return c.IdmappedStorage(fmt.Sprintf("/proc/self/fd/%d", source.Fd()), args.fstype)
 		}
 	}
 

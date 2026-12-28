@@ -42,11 +42,13 @@ ENV CGO_ENABLED=1 \
     CGO_LDFLAGS="-lintl" \
     CGO_LDFLAGS_ALLOW="(-Wl,-wrap,pthread_create)|(-Wl,-z,now)"
 
+# libsqlite3 as in the Makefile: cowsql uses the system's SQLite, and incusd crashes on its first
+# database write when go-sqlite3 brings along another version.
 WORKDIR /build/incus
 COPY . .
 RUN --mount=type=cache,target=/root/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go build -trimpath -ldflags "-s -w" -o /out/incusd ./cmd/incusd \
+    go build -trimpath -tags libsqlite3 -ldflags "-s -w" -o /out/incusd ./cmd/incusd \
     && go build -trimpath -ldflags "-s -w" -o /out/incus ./cmd/incus \
     && printf '%s\n' "${INCUS_REVISION}" > /out/incus-revision
 

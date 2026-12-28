@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -39,6 +38,7 @@ type Remote struct {
 	Project         string     `yaml:"project,omitempty"`
 	Protocol        string     `yaml:"protocol,omitempty"`
 	CredHelper      string     `yaml:"credentials_helper,omitempty"`
+	KeyAgent        bool       `yaml:"key_agent,omitempty"`
 	Public          bool       `yaml:"public"`
 	Global          bool       `yaml:"-"`
 	Static          bool       `yaml:"-"`
@@ -161,7 +161,7 @@ func (c *Config) getInstanceServer(args *incus.ConnectionArgs, remote Remote, ad
 	}
 
 	// HTTPs
-	if !slices.Contains([]string{api.AuthenticationMethodOIDC}, remote.AuthType) && (args.TLSClientCert == "" || args.TLSClientKey == "") {
+	if !slices.Contains([]string{api.AuthenticationMethodOIDC}, remote.AuthType) && (args.TLSClientCert == "" || (args.TLSClientKey == "" && args.TLSClientSigner == nil)) {
 		return nil, errors.New("Missing TLS client certificate and key")
 	}
 
@@ -441,11 +441,9 @@ func (c *Config) getConnectionArgs(name string, addr string) (*incus.ConnectionA
 			c.oidcTokens = map[string]*oidc.Tokens[*oidc.IDTokenClaims]{}
 		}
 
-		tokenPath := c.OIDCTokenPath(name)
-
 		if c.oidcTokens[name] == nil {
-			if util.PathExists(tokenPath) {
-				content, err := os.ReadFile(tokenPath)
+			if c.HasFile(OIDCTokenFile(name)) {
+				content, err := c.ReadFile(OIDCTokenFile(name))
 				if err != nil {
 					return nil, err
 				}
@@ -472,8 +470,8 @@ func (c *Config) getConnectionArgs(name string, addr string) (*incus.ConnectionA
 	}
 
 	// Server certificate
-	if util.PathExists(c.ServerCertPath(name)) {
-		content, err := os.ReadFile(c.ServerCertPath(name))
+	if c.hasFile(remote.Global, ServerCertFile(name)) {
+		content, _, err := c.readFile(remote.Global, ServerCertFile(name))
 		if err != nil {
 			return nil, err
 		}
@@ -488,6 +486,15 @@ func (c *Config) getConnectionArgs(name string, addr string) (*incus.ConnectionA
 
 	// Client certificate
 	var err error
+
+	if remote.KeyAgent {
+		args.TLSClientCert, args.TLSClientSigner, args.TLSCA, err = c.GetSSHAgentCertificate(name)
+		if err != nil {
+			return nil, err
+		}
+
+		return &args, nil
+	}
 
 	args.TLSClientCert, args.TLSClientKey, args.TLSCA, err = c.GetClientCertificate(name)
 	if err != nil {

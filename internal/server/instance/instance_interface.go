@@ -188,6 +188,7 @@ type Instance interface {
 	LogPath() string
 	RunPath() string
 	DevicesPath() string
+	ShmountsPath() string
 
 	// Storage.
 	StoragePool() (string, error)
@@ -221,6 +222,7 @@ type Container interface {
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
 	DevptsFd() (*os.File, error)
+	InitPidFd() (*os.File, error)
 	IdmappedStorage(path string, fstype string) idmap.StorageType
 }
 
@@ -235,6 +237,7 @@ type VM interface {
 	GetNVRAM() (*uefi.Store, error)
 	SetNVRAM(store *uefi.Store) error
 	ResetNVRAM() error
+	DiscardBitmaps() error
 	QemuArchConfig() (string, string, error)
 }
 
@@ -273,6 +276,7 @@ type MigrateArgs struct {
 	StateConn             func(ctx context.Context) (io.ReadWriteCloser, error)
 	StateConnExtra        func(ctx context.Context, count int) ([]io.ReadWriteCloser, error) // Extra state connections, nil when this side can't provide them.
 	FilesystemConn        func(ctx context.Context) (io.ReadWriteCloser, error)
+	FilesystemConnExtra   func(ctx context.Context, count int) ([]io.ReadWriteCloser, error) // Extra disk transfer connections, nil when this side can't provide them.
 	Snapshots             bool
 	Live                  bool
 	Disconnect            func()
@@ -287,7 +291,8 @@ type MigrateSendArgs struct {
 	AllowInconsistent    bool
 	Devices              api.DevicesMap
 	SkipDependentVolumes []string
-	KeepPaused           bool // Leave the instance paused once the live migration completes.
+	KeepPaused           bool                             // Leave the instance paused once the live migration completes.
+	InstanceOperation    *operationlock.InstanceOperation // Lock already held (and released) by the caller, if any.
 }
 
 // MigrateReceiveArgs represent arguments for instance migration receive.
@@ -298,4 +303,8 @@ type MigrateReceiveArgs struct {
 	Refresh               bool
 	RefreshExcludeOlder   bool
 	MigrationAttemptGuard func() error
+	AllowDependentVolumes bool // Whether the dependent volumes sent by the source may be created.
+	AllowBaseImage        bool // Whether the root volume may be pre-filled from the base image.
+
+	DependentVolumeCreated func(deviceName string) // Called for each dependent volume created.
 }
