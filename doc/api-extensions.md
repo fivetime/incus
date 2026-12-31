@@ -4313,8 +4313,8 @@ live migration can be refused before the container is frozen. Each entry has a
 `type`, the `pid` and `command` of the process, the `fd` and its `path`.
 
 The only type so far is `writable-psi`: a descriptor open for writing on
-`/proc/pressure/{cpu,io,irq,memory}` or on a cgroup's `*.pressure` file. It may
-hold a trigger that the kernel cannot export. systemd 254 and later keeps such
+`/proc/pressure/{cpu,io,irq,memory}` or on the `*.pressure` file of a cgroup. It
+may hold a trigger that the kernel cannot export. systemd 254 and later keeps such
 descriptors open.
 
 At most 32 entries are returned. An empty list is no guarantee: a process may
