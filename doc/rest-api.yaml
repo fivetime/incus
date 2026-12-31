@@ -3314,6 +3314,61 @@ paths:
           $ref: "#/responses/Conflict"
         "500":
           $ref: "#/responses/InternalServerError"
+  /1.0/instances/{name}/checkpoint-blockers:
+    get:
+      description: |-
+        Lists what the processes of a running container hold that CRIU cannot
+        checkpoint. An empty list does not guarantee that a checkpoint works.
+      produces:
+      - application/json
+      tags:
+      - instances
+      summary: Get what prevents a checkpoint
+      operationId: instance_checkpoint_blockers_get
+      parameters:
+      - type: string
+        description: Instance name
+        name: name
+        in: path
+        required: true
+      - type: string
+        description: Project name
+        name: project
+        in: query
+      responses:
+        "200":
+          description: Checkpoint blockers
+          schema:
+            description: Sync response
+            type: object
+            properties:
+              metadata:
+                description: List of checkpoint blockers
+                type: array
+                items:
+                  $ref: "#/definitions/InstanceCheckpointBlocker"
+              status:
+                description: Status description
+                type: string
+                example: Success
+              status_code:
+                description: Status code
+                type: integer
+                example: 200
+              type:
+                description: Response type
+                type: string
+                example: sync
+        "400":
+          $ref: "#/responses/BadRequest"
+        "403":
+          $ref: "#/responses/Forbidden"
+        "404":
+          $ref: "#/responses/NotFound"
+        "409":
+          $ref: "#/responses/Conflict"
+        "500":
+          $ref: "#/responses/InternalServerError"
   /1.0/instances/{name}/console:
     get:
       description: |-
@@ -17293,6 +17348,40 @@ definitions:
         example: false
       target:
         $ref: "#/definitions/BackupTarget"
+    x-go-package: github.com/lxc/incus/v7/shared/api
+  InstanceCheckpointBlocker:
+    description: |-
+      InstanceCheckpointBlocker is a piece of kernel state held by a process of a
+      running container that CRIU cannot checkpoint.
+    type: object
+    properties:
+      command:
+        description: Command name of the process
+        type: string
+        x-go-name: Command
+        example: systemd
+      fd:
+        description: File descriptor
+        type: integer
+        format: int64
+        x-go-name: FD
+        example: 31
+      path:
+        description: Path of the file, as seen by the process
+        type: string
+        x-go-name: Path
+        example: /sys/fs/cgroup/init.scope/memory.pressure
+      pid:
+        description: Process ID, as seen by the server
+        type: integer
+        format: int64
+        x-go-name: PID
+        example: 13380
+      type:
+        description: What cannot be checkpointed
+        type: string
+        x-go-name: Type
+        example: writable-psi
     x-go-package: github.com/lxc/incus/v7/shared/api
   InstanceConsolePost:
     type: object

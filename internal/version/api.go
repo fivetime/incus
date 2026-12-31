@@ -651,6 +651,7 @@ var APIExtensions = []string{
 	"container_syscall_intercept_mount_fuseblk_remount",
 	"storage_backup_refresh_ownership",
 	"migration_mount_facts",
+	"instance_checkpoint_blockers",
 }
 
 // APIExtensionsCount returns the number of available API extensions.

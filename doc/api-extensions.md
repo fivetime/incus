@@ -4304,3 +4304,20 @@ A bind mount restored by CRIU keeps the attributes it had on the source, so
 two servers that differ in these facts cannot live migrate containers to each
 other. A path that does not exist is left out, and the map is empty when the
 mount table cannot be read.
+
+## `instance_checkpoint_blockers`
+
+Adds `GET /1.0/instances/NAME/checkpoint-blockers`, which lists what the
+processes of a running container hold that CRIU cannot checkpoint, so that a
+live migration can be refused before the container is frozen. Each entry has a
+`type`, the `pid` and `command` of the process, the `fd` and its `path`.
+
+The only type so far is `writable-psi`: a descriptor open for writing on
+`/proc/pressure/{cpu,io,irq,memory}` or on the `*.pressure` file of a cgroup. It
+may hold a trigger that the kernel cannot export. systemd 254 and later keeps such
+descriptors open.
+
+At most 32 entries are returned. An empty list is no guarantee: a process may
+open such a file afterwards, and a bind mount of a single pressure file or a
+descriptor queued in a socket is not found. CRIU still checks these when it
+creates the checkpoint.
