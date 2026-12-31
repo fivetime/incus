@@ -202,6 +202,13 @@ var instanceAccessCmd = APIEndpoint{
 	Get: APIEndpointAction{Handler: instanceAccess, AccessHandler: allowPermission(auth.ObjectTypeInstance, auth.EntitlementCanView, "name")},
 }
 
+var instanceCheckpointBlockersCmd = APIEndpoint{
+	Name: "instanceCheckpointBlockers",
+	Path: "instances/{name}/checkpoint-blockers",
+
+	Get: APIEndpointAction{Handler: instanceCheckpointBlockersGet, AccessHandler: allowPermission(auth.ObjectTypeInstance, auth.EntitlementCanView, "name")},
+}
+
 var instanceDebugMemoryCmd = APIEndpoint{
 	Name: "instanceDebugMemory",
 	Path: "instances/{name}/debug/memory",

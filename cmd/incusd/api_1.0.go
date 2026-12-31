@@ -80,6 +80,7 @@ var api10 = []APIEndpoint{
 	instanceStorageHandoverCmd,
 	idmapUsageCmd,
 	instanceAccessCmd,
+	instanceCheckpointBlockersCmd,
 	instanceDebugMemoryCmd,
 	instanceDebugRepairCmd,
 	migrationAttemptsCmd,
