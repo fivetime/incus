@@ -118,10 +118,16 @@ RUN apk add --no-cache \
     && git clone --filter=blob:none "${LXC_REPOSITORY}" /build/lxc \
     && git -C /build/lxc checkout --detach "${LXC_REF}"
 
+# Reconnect to the seccomp proxy when a process attaches after the daemon was
+# replaced. Otherwise "incus exec" times out in a guest that made an
+# intercepted system call while the daemon was down.
+COPY deploy/image/lxc-attach-seccomp-reconnect.patch /tmp/
+
 RUN wget -q -O /tmp/lxc-restore-pidfd.patch "${LXC_RESTORE_PIDFD_PATCH}" \
     && echo "${LXC_RESTORE_PIDFD_SHA256}  /tmp/lxc-restore-pidfd.patch" | sha256sum -c - \
     && git -C /build/lxc apply /tmp/lxc-restore-pidfd.patch \
-    && printf '%s\n' "${LXC_RESTORE_PIDFD_SHA256}" > /build/lxc.patch.sha256 \
+    && git -C /build/lxc apply /tmp/lxc-attach-seccomp-reconnect.patch \
+    && sha256sum /tmp/lxc-restore-pidfd.patch /tmp/lxc-attach-seccomp-reconnect.patch | cut -d ' ' -f 1 > /build/lxc.patch.sha256 \
     && meson setup /build/lxc/build /build/lxc \
       --prefix=/usr \
       -Dtests=false \

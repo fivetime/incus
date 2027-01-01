@@ -1,0 +1,50 @@
+diff --git a/src/lxc/commands.c b/src/lxc/commands.c
+index b6d36bdf5..529ab91bc 100644
+--- a/src/lxc/commands.c
++++ b/src/lxc/commands.c
+@@ -1671,9 +1671,16 @@ static int lxc_cmd_seccomp_notify_add_listener_callback(int fd,
+ 		goto out;
+ 	}
+ 
++	/*
++	 * The proxy fd is closed when the proxy was unreachable while a system
++	 * call was forwarded, e.g. because the proxy was being restarted. Try
++	 * to reconnect like seccomp_notify_handler() does.
++	 */
+ 	if (!handler->conf->seccomp.notifier.wants_supervision ||
+-	    handler->conf->seccomp.notifier.proxy_fd < 0) {
+-		SYSERROR("No seccomp proxy fd specified");
++	    handler->conf->seccomp.notifier.proxy_addr.sun_path[1] == '\0' ||
++	    (handler->conf->seccomp.notifier.proxy_fd < 0 &&
++	     seccomp_notify_reconnect(handler) < 0)) {
++		ERROR("No seccomp proxy fd specified");
+ 		rsp.ret = -EINVAL;
+ 		goto out;
+ 	}
+diff --git a/src/lxc/lxcseccomp.h b/src/lxc/lxcseccomp.h
+index 93ff19ca0..80067933c 100644
+--- a/src/lxc/lxcseccomp.h
++++ b/src/lxc/lxcseccomp.h
+@@ -80,6 +80,9 @@ __hidden extern int lxc_seccomp_load(struct lxc_conf *conf);
+ __hidden extern int lxc_read_seccomp_config(struct lxc_conf *conf);
+ __hidden extern void lxc_seccomp_free(struct lxc_seccomp *seccomp);
+ __hidden extern int seccomp_notify_cleanup_handler(int fd, void *data);
++#if HAVE_DECL_SECCOMP_NOTIFY_FD
++__hidden extern int seccomp_notify_reconnect(struct lxc_handler *handler);
++#endif
+ __hidden extern int seccomp_notify_handler(int fd, uint32_t events, void *data,
+ 					   struct lxc_async_descr *descr);
+ __hidden extern void seccomp_conf_init(struct lxc_conf *conf);
+diff --git a/src/lxc/seccomp.c b/src/lxc/seccomp.c
+index 3ba54331d..18b1b0bec 100644
+--- a/src/lxc/seccomp.c
++++ b/src/lxc/seccomp.c
+@@ -1334,7 +1334,7 @@ void lxc_seccomp_free(struct lxc_seccomp *seccomp)
+ }
+ 
+ #if HAVE_DECL_SECCOMP_NOTIFY_FD
+-static int seccomp_notify_reconnect(struct lxc_handler *handler)
++int seccomp_notify_reconnect(struct lxc_handler *handler)
+ {
+ 	__do_close int notify_fd = -EBADF;
+ 

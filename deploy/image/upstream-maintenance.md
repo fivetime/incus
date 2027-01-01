@@ -37,6 +37,14 @@ lxc/lxc#4734. The pinned LXC already provides `environment_runtime_hooks`, so
 the Incus upstream merge of the same date activates split runtime and hook
 environments; validate both together.
 
+`lxc-attach-seccomp-reconnect.patch` (2027-01-01) is a second LXC patch. The
+LXC monitor closes its connection to the seccomp proxy when a system call is
+intercepted while the daemon is down. Later intercepted calls reconnect, but
+attaching a process only failed, so `incus exec` timed out until the guest
+made such a call. The patch reconnects there too. The monitor keeps the
+library it started with, so a guest needs a restart to get the fix. Drop the
+patch once LXC reconnects in `lxc_cmd_seccomp_notify_add_listener_callback`.
+
 The subsequent CRIU release on 2026-10-01 integrates official `criu-dev`
 `4485a86da` and retains the three container restoration fixes plus a buffer-size
 argument adaptation at `df1e64a6b`. Incus image revision `3a2c173e99` also includes
